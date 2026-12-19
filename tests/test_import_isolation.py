@@ -244,8 +244,8 @@ def test_public_tensor_bindings_exist(package):
         assert bindings == public._EXPORTS
 
 
-def test_source_consumer_import_without_cannbotdsl():
-    """Both the module and its lazy public entry point defer native compilation."""
+def test_attention_delivery_imports_without_cannbotdsl():
+    """PR 4 and 5 can resolve the public bindings without loading the native compiler."""
     script = f"""
 import sys
 from types import ModuleType
@@ -254,6 +254,7 @@ sys.path.insert(0, {str(PACKAGE.parent)!r})
 sys.modules["cannbotdsl"] = None
 torch = ModuleType("torch")
 torch.Tensor = type("Tensor", (), {{}})
+torch.device = type("device", (), {{}})
 torch.dtype = type("dtype", (), {{}})
 sys.modules["torch"] = torch
 triton = ModuleType("triton")
@@ -264,11 +265,23 @@ language = ModuleType("triton.language")
 language.constexpr = object()
 sys.modules["triton.language"] = language
 
-from dsv41_kernels.attention import supports_source_consumer
-from dsv41_kernels.attention import source_consumer
+from dsv41_kernels import attention
+from dsv41_kernels.attention import c2_compress, decode_plan, qsmla_n8, source_consumer
 
-assert supports_source_consumer is source_consumer.supports_source_consumer
+for name, module in {{
+    "allocate_fused_mla_workspace": qsmla_n8,
+    "copy_draft_plan": decode_plan,
+    "copy_qli_plan": decode_plan,
+    "copy_qli_plan_pair": decode_plan,
+    "project_t6": c2_compress,
+    "run_qkv_source_consumer": source_consumer,
+    "supports_source_consumer": source_consumer,
+}}.items():
+    assert name in attention.__all__
+    assert getattr(attention, name) is getattr(module, name)
+assert c2_compress._compile.cache_info().currsize == 0
 assert source_consumer._write_short_indices_body.cache_info().currsize == 0
 assert "dsv41_kernels.attention.qkv_prelude" not in sys.modules
+assert "dsv41_kernels.attention.qsmla_n8_dsl" not in sys.modules
 """
     subprocess.run([sys.executable, "-I", "-S", "-B", "-c", script], check=True)

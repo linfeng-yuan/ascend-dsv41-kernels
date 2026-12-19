@@ -10,7 +10,7 @@ Use Python 3.10 or newer. For CPU inspection use a clean virtual environment.
 ```sh
 python -m pip install build pytest ruff mypy
 python -m build --wheel
-python -m pip install --no-deps dist/ascend_dsv41_kernels-0.1.0-py3-none-any.whl
+python -m pip install --no-deps dist/ascend_dsv41_kernels-0.1.1-py3-none-any.whl
 python -I -c "import dsv41_kernels as k; print(k.check_compatibility())"
 python -m pytest tests
 ruff check src tests

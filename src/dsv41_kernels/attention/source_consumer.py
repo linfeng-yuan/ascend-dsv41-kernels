@@ -842,6 +842,128 @@ def compile_source_consumer(
     return d.compile(run, *specs)
 
 
+def run_qkv_source_consumer(
+    x_fp8: torch.Tensor,
+    x_scale: torch.Tensor,
+    qkv_weight: torch.Tensor,
+    qkv_scale: torch.Tensor,
+    q_gamma: torch.Tensor,
+    kv_gamma: torch.Tensor,
+    qb_weight: torch.Tensor,
+    qb_scale: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    slots: torch.Tensor,
+    cache: torch.Tensor,
+    combined: torch.Tensor,
+    padded_scale: torch.Tensor,
+    q_quant: torch.Tensor,
+    q_scale: torch.Tensor,
+    q_norm: torch.Tensor,
+    q_out: torch.Tensor,
+    gap_units: int,
+    q_eps: float,
+    kv_eps: float,
+    *,
+    scale_stride: int,
+    hidden: torch.Tensor,
+    index_weight: torch.Tensor,
+    index_scale: torch.Tensor,
+    index_head_weight: torch.Tensor,
+    index_weight_partial: torch.Tensor,
+    index_query: torch.Tensor,
+    index_query_scales: torch.Tensor,
+    index_query_weight: torch.Tensor,
+    key: torch.Tensor,
+    key_scales: torch.Tensor,
+    table: torch.Tensor,
+    positions: torch.Tensor,
+    cu: torch.Tensor,
+    used: torch.Tensor,
+    candidates: torch.Tensor,
+    counts: torch.Tensor,
+    scores: torch.Tensor,
+    out: torch.Tensor,
+    lengths: torch.Tensor,
+) -> torch.Tensor:
+    """Write SWA KV, project Q, and publish C1 TopK in one six-row launch.
+
+    Use the same first 21 arguments as `run_qkv_prelude` with no BF16
+    intermediate output. The caller checks the packed TP8 layouts and orders
+    the current request's L20 candidate producer before launch. Use
+    `pack_qb_32aic_1d_nz` on the dense Indexer Q-B weight and its byte scales
+    to prepare `index_weight` and `index_scale` before graph capture. Pass the
+    BF16 [32, 5120] NZ head weight as `index_head_weight`.
+
+    All output and scratch buffers are caller-owned. The index weight partial
+    is FP32 [96, 32]. Supply the projection's packed index outputs as
+    [6, 2048], [6, 128], and [6, 32], and uint16 scores as [6, 32768].
+    For context up to 512 the kernel writes direct chronological indices and
+    leaves the index projection and score scratch unused.
+
+    Return the BF16 [6, 8, 512] view of `q_out`.
+    """
+    rows = 6
+    if x_fp8.shape[0] != rows or positions.shape != (rows,) or scale_stride not in (rows, 32):
+        raise ValueError("C1 QKV consumer requires six rows and scale stride 6 or 32")
+    query = q_out.view(rows, 8, 512)
+    program = compile_source_consumer(
+        rows,
+        key.shape[0],
+        key.stride(0),
+        table.shape[1],
+        positions.dtype,
+        prefix_stride=scale_stride,
+        score_ring_depth=4,
+    )
+    program(
+        x_fp8,
+        x_scale,
+        qkv_weight,
+        qkv_scale,
+        q_gamma,
+        kv_gamma,
+        qb_weight,
+        qb_scale,
+        cos,
+        sin,
+        slots,
+        cache,
+        combined,
+        padded_scale,
+        q_quant,
+        q_scale,
+        q_norm,
+        q_out,
+        gap_units,
+        q_eps,
+        kv_eps,
+        hidden,
+        index_weight,
+        index_scale,
+        index_head_weight,
+        index_weight_partial,
+        index_query,
+        index_query_scales,
+        index_query_weight,
+        index_query.view(rows * 32, 64),
+        index_query_scales.view(rows * 32, 4),
+        index_query_weight,
+        key.flatten(1),
+        key_scales.flatten(1),
+        table,
+        positions,
+        cu,
+        used,
+        candidates.view(rows, 2048),
+        counts,
+        scores,
+        out,
+        lengths.view(rows),
+    )
+    return query
+
+
 def supports_source_consumer(
     q, qs, w, cache, common, pos, candidates, counts, out, lengths, *, ratio=1, cube_cores: int = 32
 ):

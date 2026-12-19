@@ -128,10 +128,12 @@ def _paired_qli_decode_plan(
 
 
 def copy_qli_plan(out, table, cu, lens, residual, full=None):
+    """Copy the live QLI plan into caller-owned output and optional full-graph buffers."""
     _qli_decode_plan[(1,)](out, *table, cu, lens, residual, LIMIT=_LIMIT, full=full)
 
 
 def copy_qli_plan_pair(c1, c2):
+    """Copy C1 and C2 in one launch using two `copy_qli_plan` argument tuples."""
     out1, table1, cu1, lens1, _, full1 = c1 if len(c1) == 6 else (*c1, None)
     out2, table2, cu2, lens2, residual2, full2 = c2 if len(c2) == 6 else (*c2, None)
     _paired_qli_decode_plan[(2,)](
@@ -189,7 +191,8 @@ def _draft_swa_plan(out, plans, cu):
     tl.store(out + off, tl.load(plans + row * 1024 + off))
 
 
-def copy_draft_plan(out, table, cu):
+def copy_draft_plan(out: torch.Tensor, table: torch.Tensor, cu: torch.Tensor) -> None:
+    """Copy the live DSpark SWA plan from `build_draft_table` into `out`."""
     _draft_swa_plan[(1,)](out, table, cu)
 
 

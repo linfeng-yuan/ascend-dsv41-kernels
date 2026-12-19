@@ -97,6 +97,7 @@ from .qsmla_n8 import (
     TILE_VEC_M,
     WS_BYTES_PER_CORE,
     D,
+    _addr_tab_w,
     _md_plan,
 )
 
@@ -249,11 +250,6 @@ def _addr_vec_eligible(ori_kv, ori_bt, ori_idx, cmp_kv, cmp_bt, cmp_idx):
     return pool_supports_vector_addressing(ori_kv, ori_bt, ori_idx, KV_ROW_BYTES_ORI) and (
         cmp_kv is None or pool_supports_vector_addressing(cmp_kv, cmp_bt, cmp_idx, KV_ROW_BYTES_CMP)
     )
-
-
-def _addr_tab_w(k):
-    """Pad logical sparse columns to a full 128-token tile in either UB mode."""
-    return ((k + 127) // 128) * 128
 
 
 def _addr_pipe_view(slot, begin, count):

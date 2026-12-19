@@ -24,7 +24,7 @@ def test_abi_without_device(monkeypatch):
     status = kernels.check_compatibility()
     assert kernels.CHAMPION_BASELINE == "ba7e58d"
     assert status.abi_version == kernels.ABI_VERSION == "1.0"
-    assert status.package_version == kernels.__version__ == "0.1.0"
+    assert status.package_version == kernels.__version__ == "0.1.1"
     assert not status.eligible_950dt_tp8 and "torch_npu" in status.reason
     with pytest.raises(FrozenInstanceError):
         status.reason = "mutated"
@@ -102,6 +102,129 @@ def test_invalid_compile_parameters():
         AttentionKernelConfig(score_ring_depth=0)
     with pytest.raises(ValueError):
         FP4MoEConfig(slices=0)
+
+
+@pytest.mark.parametrize(("rows", "swa_only", "columns"), [(5, True, 256), (6, True, 128), (6, False, 640)])
+def test_fused_mla_workspace(monkeypatch, rows, swa_only, columns):
+    torch = pytest.importorskip("torch")
+    from dsv41_kernels.attention import allocate_fused_mla_workspace, qsmla_n8
+
+    monkeypatch.setattr(qsmla_n8, "_get_cube_core_num", lambda _: 32)
+    metadata = torch.empty((1024,), dtype=torch.int32)
+    workspace, addresses = allocate_fused_mla_workspace(metadata, num_tokens=rows, swa_only=swa_only)
+    assert workspace.shape == (32 * 2 * (16 * 512 + 2 * 16) * 4,)
+    assert addresses.shape == ((rows + 32) * columns * 4,)
+    assert workspace.dtype == addresses.dtype == torch.uint8
+    assert workspace.is_contiguous() and addresses.is_contiguous()
+    assert workspace.device == addresses.device == metadata.device
+    assert addresses.data_ptr() == workspace.data_ptr() + workspace.numel()
+    with pytest.raises(ValueError, match="five SWA-only rows or six rows"):
+        allocate_fused_mla_workspace(metadata, num_tokens=5, swa_only=False)
+    monkeypatch.setattr(qsmla_n8, "_get_cube_core_num", lambda _: 30)
+    with pytest.raises(ValueError, match="32 Cube cores"):
+        allocate_fused_mla_workspace(metadata, num_tokens=rows, swa_only=swa_only)
+
+
+def test_public_c2_projection(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from dsv41_kernels.attention import c2_compress, project_t6
+
+    launches = []
+    monkeypatch.setattr(c2_compress, "_compile", lambda: lambda *args: launches.append(args))
+    hidden = torch.empty((6, 5120), dtype=torch.bfloat16, requires_grad=True)
+    weight = torch.empty((1024, 5120), dtype=torch.bfloat16, requires_grad=True)
+    result = project_t6(hidden, weight)
+    [(x, w, out)] = launches
+    assert (x.data_ptr(), w.data_ptr()) == (hidden.data_ptr(), weight.data_ptr())
+    assert not x.requires_grad and not w.requires_grad
+    assert out is result and result.shape == (6, 1024) and result.dtype == torch.float32
+
+
+@pytest.mark.parametrize(("stride", "position_type"), [(6, "int64"), (32, "int32")])
+def test_qkv_ring4_consumer_launch(monkeypatch, stride, position_type):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("triton")
+    from dsv41_kernels.attention import run_qkv_source_consumer, source_consumer
+
+    builds = []
+    launches = []
+
+    def compile_consumer(*args, **kwargs):
+        builds.append((args, kwargs))
+        return lambda *tensors: launches.append(tensors)
+
+    monkeypatch.setattr(source_consumer, "compile_source_consumer", compile_consumer)
+    x_fp8 = torch.empty((6, 5120), dtype=torch.float8_e4m3fn)
+    q_out = torch.empty((6, 4096), dtype=torch.bfloat16)
+    prefix = (x_fp8, *(object() for _ in range(16)), q_out, 17, 1e-6, 2e-6)
+    index_query = torch.empty((6, 2048), dtype=torch.uint8)
+    index_scales = torch.empty((6, 128), dtype=torch.uint8)
+    index_weights = torch.empty((6, 32), dtype=torch.float32)
+    # Use padded pages so flattening must preserve the original page pitch.
+    keys = torch.empty((4, 9216), dtype=torch.uint8)[:, :8192].view(4, 128, 1, 64)
+    key_scales = torch.empty((4, 9216), dtype=torch.uint8)[:, :512].view(4, 128, 1, 4)
+    positions = torch.arange(6, dtype=getattr(torch, position_type))
+    table = torch.zeros((1, 17), dtype=torch.int32)
+    candidates = torch.empty((6, 1, 2048), dtype=torch.int32)
+    lengths = torch.empty((6, 1), dtype=torch.int32)
+    index_inputs = {
+        name: object()
+        for name in ("hidden", "index_weight", "index_scale", "index_head_weight", "index_weight_partial")
+    }
+    arguments = {
+        **index_inputs,
+        "index_query": index_query,
+        "index_query_scales": index_scales,
+        "index_query_weight": index_weights,
+        "key": keys,
+        "key_scales": key_scales,
+        "table": table,
+        "positions": positions,
+        "cu": torch.tensor([0, 6], dtype=torch.int32),
+        "used": torch.tensor([513], dtype=torch.int32),
+        "candidates": candidates,
+        "counts": torch.empty((6, 1), dtype=torch.int32),
+        "scores": torch.empty((6, 32768), dtype=torch.uint16),
+        "out": torch.empty((6, 512), dtype=torch.int32),
+        "lengths": lengths,
+    }
+    query = run_qkv_source_consumer(*prefix, scale_stride=stride, **arguments)
+    assert query.shape == (6, 8, 512) and query.data_ptr() == q_out.data_ptr()
+    assert builds == [((6, 4, 9216, 17, positions.dtype), {"prefix_stride": stride, "score_ring_depth": 4})]
+    [launch] = launches
+    assert len(launch) == 43
+    assert all(
+        a is b
+        for a, b in zip(
+            launch[:29], (*prefix, *index_inputs.values(), index_query, index_scales, index_weights), strict=True
+        )
+    )
+    for view, original, shape in (
+        (launch[29], index_query, (192, 64)),
+        (launch[30], index_scales, (192, 4)),
+        (launch[32], keys, (4, 8192)),
+        (launch[33], key_scales, (4, 512)),
+        (launch[38], candidates, (6, 2048)),
+        (launch[42], lengths, (6,)),
+    ):
+        assert view.shape == shape and view.data_ptr() == original.data_ptr()
+    assert launch[31] is index_weights
+    assert launch[32].stride(0) == launch[33].stride(0) == 9216
+    assert all(
+        launch[i] is arguments[name]
+        for i, name in (
+            (34, "table"),
+            (35, "positions"),
+            (36, "cu"),
+            (37, "used"),
+            (39, "counts"),
+            (40, "scores"),
+            (41, "out"),
+        )
+    )
+    with pytest.raises(ValueError, match="scale stride"):
+        run_qkv_source_consumer(*prefix, scale_stride=5, **arguments)
+    assert len(builds) == len(launches) == 1
 
 
 def test_flag_id_registry():

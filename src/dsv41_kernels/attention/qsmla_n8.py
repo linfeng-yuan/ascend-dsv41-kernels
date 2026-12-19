@@ -795,9 +795,14 @@ def _validate_lengths(x, *, name, rows):
         raise ValueError(f"Invalid input: {name} must be int32 with shape [T1, 1]")
 
 
-def construct_workspace(metadata, addr_bytes=0):
-    # Query the same device core count as metadata; workspace capacity determines the launch grid.
-    blocks = _get_cube_core_num(metadata.device)
+def _addr_tab_w(k: int) -> int:
+    """Pad logical sparse columns to a full 128-token tile in either UB mode."""
+    return ((k + TILE_N - 1) // TILE_N) * TILE_N
+
+
+def _allocate_mla_workspace(
+    metadata: torch.Tensor, blocks: int, addr_bytes: int
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     if not 0 < blocks <= AIC_CORE_MAX_NUM:
         raise ValueError(f"Invalid input: core count must be in 1..{AIC_CORE_MAX_NUM}, got {blocks}")
     ws_bytes = blocks * WS_BYTES_PER_CORE
@@ -805,7 +810,33 @@ def construct_workspace(metadata, addr_bytes=0):
     # Each producer writes the live half of its FD slot before publication.
     # Append the prepass row-index table to the same device allocation.
     # The kernel writes and reads the table without host staging or H2D copies.
-    return torch.empty(ws_bytes + addr_bytes, dtype=torch.uint8, device=metadata.device)
+    storage = torch.empty(ws_bytes + addr_bytes, dtype=torch.uint8, device=metadata.device)
+    if addr_bytes:
+        return storage[:ws_bytes], storage[ws_bytes:]
+    return storage, None
+
+
+def allocate_fused_mla_workspace(
+    metadata: torch.Tensor, *, num_tokens: int, swa_only: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Allocate the workspace and address views for one 32-Cube fused MLA launch.
+
+    Pass the launch's MLA metadata and the same `num_tokens` and `swa_only`
+    values used by the fused layer. Supports five-row draft SWA and six-row
+    SWA or compressed MLA. The caller owns and may reuse both uint8 views for
+    ordered launches or graph replay.
+    """
+    if num_tokens not in (5, 6) or (num_tokens == 5 and not swa_only):
+        raise ValueError("Fused MLA requires five SWA-only rows or six rows")
+    blocks = _get_cube_core_num(metadata.device)
+    if blocks != 32:
+        raise ValueError(f"Fused MLA requires 32 Cube cores, got {blocks}")
+    columns = _addr_tab_w(256 if num_tokens == 5 else 128)
+    if not swa_only:
+        columns += _addr_tab_w(512)
+    workspace, addresses = _allocate_mla_workspace(metadata, blocks, (num_tokens + blocks) * columns * 4)
+    assert addresses is not None
+    return workspace, addresses
 
 
 def run_qsmla_n8(
@@ -878,12 +909,12 @@ def run_qsmla_n8(
     if not math.isfinite(scale) or scale <= 0:
         raise ValueError("softmax_scale must be finite and positive")
 
-    from .qsmla_n8_dsl import _addr_tab_w, _get_compiled_variant, _select_addr_mode
+    from .qsmla_n8_dsl import _get_compiled_variant, _select_addr_mode
 
     # An absent length tensor activates all sparse-index columns; the kernel
     # reads K from the index shape without allocating a replacement tensor.
-    addr_ws = None
     addr_bytes = 0
+    blocks = _get_cube_core_num(metadata.device)
     addr_mode = _select_addr_mode(
         ori_kv,
         ori_block_table,
@@ -894,7 +925,7 @@ def run_qsmla_n8(
     )
     if (
         addr_mode in ("local", "local32")
-        and (q.shape[0] == 6 or (q.shape[0] == 7 and addr_mode == "local32" and _get_cube_core_num(q.device) == 32))
+        and (q.shape[0] == 6 or (q.shape[0] == 7 and addr_mode == "local32" and blocks == 32))
         and not return_softmax_lse
         and cmp_kv is not None
         and cu_seqlens_q.numel() == 2
@@ -903,7 +934,7 @@ def run_qsmla_n8(
         and cmp_sparse_indices.shape[2] == 512
         and ori_topk_length is not None
         and cmp_topk_length is not None
-        and _get_cube_core_num(q.device) >= 30
+        and blocks >= 30
     ):
         addr_mode = "compact32" if addr_mode == "local32" else "decode"
     elif (
@@ -923,14 +954,9 @@ def run_qsmla_n8(
         addr_bytes = q.shape[0] * columns * 4
         if addr_mode in ("local", "local32", "decode", "decode32", "compact32", "swa32"):
             # The table base identifies the core-local copy. Each AIV writes disjoint columns of the full logical row.
-            addr_bytes = (q.shape[0] + _get_cube_core_num(q.device)) * columns * 4
+            addr_bytes = (q.shape[0] + blocks) * columns * 4
     # Allocate FD staging and the address table together.
-    workspace_full = construct_workspace(metadata, addr_bytes)
-    if addr_bytes:
-        workspace = workspace_full[:-addr_bytes]
-        addr_ws = workspace_full[-addr_bytes:]
-    else:
-        workspace = workspace_full
+    workspace, addr_ws = _allocate_mla_workspace(metadata, blocks, addr_bytes)
     tensors = (
         q,
         ori_kv,

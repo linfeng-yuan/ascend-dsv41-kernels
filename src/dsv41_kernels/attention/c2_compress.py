@@ -3,19 +3,20 @@
 
 from functools import cache
 
-import cannbotdsl as d
 import torch
-from cannbotdsl import Buffer, MemLoc, Tensor, copy_options, get_block_idx, host, kernel, mem_copy
-from cannbotdsl import dtypes as dt
-from cannbotdsl.ops.matmul import matmul
-from cannbotdsl.ring_buffer import RingBuffer
-from cannbotdsl.tensor import make_layout, tile_slice
 
 from .._internal.sync_contract import STANDALONE_COMPRESS_PROJECTION_READY
 
 
 @cache
 def _compile():
+    import cannbotdsl as d
+    from cannbotdsl import Buffer, MemLoc, Tensor, copy_options, get_block_idx, host, kernel, mem_copy
+    from cannbotdsl import dtypes as dt
+    from cannbotdsl.ops.matmul import matmul
+    from cannbotdsl.ring_buffer import RingBuffer
+    from cannbotdsl.tensor import make_layout, tile_slice
+
     step = 512
 
     @kernel
@@ -50,7 +51,8 @@ def _compile():
     )
 
 
-def project_t6(x, weight):
+def project_t6(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Project BF16 [6, 5120] hidden rows with BF16 [1024, 5120] C2 weights to FP32."""
     out = x.new_empty((6, 1024), dtype=torch.float32)
     _compile()(x.detach(), weight.detach(), out)
     return out
@@ -58,13 +60,31 @@ def project_t6(x, weight):
 
 @cache
 def compile_c2_compress(rows, pages, prefix_stride=None, *, body_only=False):
-    from cannbotdsl import PIPE, get_subblock_id, is_aic, is_aiv, scalar
+    import cannbotdsl as d
+    from cannbotdsl import (
+        PIPE,
+        Buffer,
+        MemLoc,
+        Tensor,
+        copy_options,
+        get_block_idx,
+        get_subblock_id,
+        host,
+        is_aic,
+        is_aiv,
+        kernel,
+        mem_copy,
+        scalar,
+    )
+    from cannbotdsl import dtypes as dt
     from cannbotdsl.lang import vf
     from cannbotdsl.ops import reg
     from cannbotdsl.ops.cube import set_mmad_direction
+    from cannbotdsl.ops.matmul import matmul
     from cannbotdsl.ops.reg.cast import RoundingMode
     from cannbotdsl.ops.sync import vec_pipe_barrier
-    from cannbotdsl.tensor import from_tensor
+    from cannbotdsl.ring_buffer import RingBuffer
+    from cannbotdsl.tensor import from_tensor, make_layout, tile_slice
 
     step = 512
 
@@ -404,12 +424,30 @@ def compile_c2_compress(rows, pages, prefix_stride=None, *, body_only=False):
 
 @cache
 def compile_c1_compress(rows, prefix_stride=None, *, body_only=False):
-    from cannbotdsl import PIPE, get_subblock_id, is_aic, is_aiv
+    import cannbotdsl as d
+    from cannbotdsl import (
+        PIPE,
+        Buffer,
+        MemLoc,
+        Tensor,
+        copy_options,
+        get_block_idx,
+        get_subblock_id,
+        host,
+        is_aic,
+        is_aiv,
+        kernel,
+        mem_copy,
+    )
+    from cannbotdsl import dtypes as dt
     from cannbotdsl.lang import vf
     from cannbotdsl.ops import reg
     from cannbotdsl.ops.cube import set_mmad_direction
+    from cannbotdsl.ops.matmul import matmul
     from cannbotdsl.ops.reg.cast import RoundingMode
     from cannbotdsl.ops.sync import vec_pipe_barrier
+    from cannbotdsl.ring_buffer import RingBuffer
+    from cannbotdsl.tensor import make_layout, tile_slice
 
     # One 16-channel output tile per Cube. FIXPIPE rounds the 5120-wide
     # FP32 contraction to BF16 once, at the same boundary as wkv.forward.
