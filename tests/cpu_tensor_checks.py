@@ -4,6 +4,9 @@ Run this file explicitly in a fresh process with TRITON_INTERPRET=1.
 The interpreter exercises the kernel bodies, bypassing NPU dispatch checks.
 """
 
+import sys
+from types import SimpleNamespace
+
 import pytest
 import torch
 from triton.runtime.interpreter import InterpretedFunction
@@ -11,6 +14,7 @@ from triton.runtime.interpreter import InterpretedFunction
 from dsv41_kernels.engram import pack_wkv
 from dsv41_kernels.engram import state_triton as es
 from dsv41_kernels.fused_layer.spec import BackEndKind, FrontEndKind, FusedLayerSpec
+from dsv41_kernels.moe import FP4MoEWeights, TP8FP4MoERunner, local_fp4, tp8_fp4_runner
 from dsv41_kernels.spec_decode import dspark_glue as dg
 from dsv41_kernels.spec_decode import pack_draft_fc, pack_lmhead
 from dsv41_kernels.spec_decode import step_staging as st
@@ -34,6 +38,72 @@ def test_fusion_configs():
         FusedLayerSpec(5, front, back, False)
     with pytest.raises(ValueError):
         FusedLayerSpec(6, FrontEndKind.SOURCE_CONSUMER_SHORT, back, False)
+
+
+@pytest.mark.parametrize(
+    ("draft", "tokens", "capturing"),
+    [(False, n, False) for n in (1, 5, 6, 7, 35, 2048, 2049)] + [(True, 1, False), (True, 5, False), (True, 7, True)],
+)
+def test_tp8_fp4_local_padding_and_dispatch(monkeypatch, draft, tokens, capturing):
+    rows, experts, topk = (5, 128, 3) if draft else (6, 384, 6)
+    cols = 5120
+    groups = (tokens + rows - 1) // rows
+    batched = not draft and 6 < tokens <= 2048 and not capturing
+    sizes = (
+        experts * 576 * cols // 2,
+        experts * 576 * 160,
+        experts * cols * 160,
+        experts * cols * 10,
+    )
+    weights = FP4MoEWeights(*(torch.empty(size, device="meta", dtype=torch.uint8) for size in sizes))
+    x = torch.ones(tokens, cols, dtype=torch.bfloat16)
+    ids = (torch.arange(tokens)[:, None] % 4 + torch.arange(topk)).to(torch.int32)
+    prob = torch.full((tokens, topk), 0.25, dtype=torch.float32)
+    launch_sizes = []
+    seen_ids = []
+    seen_prob = []
+
+    def compile_local(config, *, draft: bool, batched: bool):
+        assert draft == runner.draft
+        assert config.pramp_mode == 0
+
+        def launch(*args):
+            group_ids = args[0]
+            probabilities, out, hidden, factor = args[11], *args[-3:]
+            assert group_ids.shape[1] == rows * topk and hidden.shape[1:] == (rows, cols)
+            assert group_ids.shape[0] == (groups if batched else 1)
+            assert args[3] is weights.w13 and args[8] is weights.w2
+            assert factor == 1.5
+            launch_sizes.append(group_ids.shape[0])
+            seen_ids.extend(group_ids.tolist())
+            seen_prob.extend(probabilities.tolist())
+            out.copy_(hidden * 2)
+
+        return launch
+
+    monkeypatch.setitem(
+        sys.modules,
+        "torch_npu",
+        SimpleNamespace(npu=SimpleNamespace(is_current_stream_capturing=lambda: capturing)),
+    )
+    monkeypatch.setattr(tp8_fp4_runner, "check_device", lambda *args: None)
+    monkeypatch.setattr(local_fp4, "compile_local_fp4", compile_local)
+    runner = TP8FP4MoERunner(draft=draft)
+    if capturing:
+        with pytest.raises(ValueError, match="capture token"):
+            runner.run_local(x, ids, prob, weights)
+    out = runner.run_local(x, ids, prob, weights, routed_scaling_factor=1.5, capture=object() if capturing else None)
+    torch.testing.assert_close(out, x * 2)
+    assert launch_sizes == ([groups] if batched else [1] * groups)
+    assert torch.tensor(seen_ids).view(-1, topk)[:tokens].tolist() == ids.tolist()
+    assert torch.tensor(seen_prob).view(-1, topk)[:tokens].tolist() == prob.tolist()
+    if tokens % rows:
+        live = tokens % rows * topk
+        tail = seen_ids[-1][live:]
+        assert set(tail).isdisjoint(seen_ids[-1][:live])
+        assert len(tail) == rows * topk - live and all(0 <= expert < experts for expert in tail)
+        assert max(tail.count(expert) for expert in tail) <= rows
+        assert seen_prob[-1][live:] == [0.0] * len(tail)
 
 
 def test_weight_packing():

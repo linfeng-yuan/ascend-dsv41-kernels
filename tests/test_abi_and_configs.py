@@ -24,7 +24,7 @@ def test_abi_without_device(monkeypatch):
     status = kernels.check_compatibility()
     assert kernels.CHAMPION_BASELINE == "ba7e58d"
     assert status.abi_version == kernels.ABI_VERSION == "1.0"
-    assert status.package_version == kernels.__version__ == "0.1.1"
+    assert status.package_version == kernels.__version__ == "0.1.2"
     assert not status.eligible_950dt_tp8 and "torch_npu" in status.reason
     with pytest.raises(FrozenInstanceError):
         status.reason = "mutated"

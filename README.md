@@ -10,7 +10,7 @@ Use Python 3.10 or newer. For CPU inspection use a clean virtual environment.
 ```sh
 python -m pip install build pytest ruff mypy
 python -m build --wheel
-python -m pip install --no-deps dist/ascend_dsv41_kernels-0.1.1-py3-none-any.whl
+python -m pip install --no-deps dist/ascend_dsv41_kernels-0.1.2-py3-none-any.whl
 python -I -c "import dsv41_kernels as k; print(k.check_compatibility())"
 python -m pytest tests
 ruff check src tests
@@ -36,6 +36,12 @@ Use the same local eight-rank order and collective sequence on every rank. Creat
 one `comm.UbMemWindowContext` outside capture, warm all selected specializations,
 then bind graph-stable tensors. Retain all workspaces until every graph using
 them is retired. Drain ranks before calling `close()` and retiring the group.
+
+`moe.TP8FP4MoERunner.run_local` consumes the same packed routed planes as
+decode and accepts any positive number of BF16 rows with caller-supplied
+expert IDs and probabilities. It returns a rank-local BF16 routed partial.
+The host can add its local shared expert output before the TP reduction.
+During capture, pass the graph's token and retain its runner.
 
 CPU checks cover packaging, interfaces and invariants. Device compilation,
 bitwise equivalence, replay and eight-rank timing require separate NPU acceptance.

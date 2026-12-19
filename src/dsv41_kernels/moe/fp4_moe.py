@@ -24,7 +24,7 @@ DEDUP_META_I32 = 128  # [0]=num_u, [1..36]=desc, [40..75]=orig, [80..115]=(u<<3)
 
 
 @cache
-def build_fp4_moe_body(config: FP4MoEConfig, *, bf16_ep: bool = True, draft: bool = False):
+def build_fp4_moe_body(config: FP4MoEConfig, *, bf16_ep: bool = True, draft: bool = False, routed_only: bool = False):
     """Return the native expert body for fixed TP8 geometry."""
     import cannbotdsl as d
     from cannbotdsl import (
@@ -1458,49 +1458,52 @@ def build_fp4_moe_body(config: FP4MoEConfig, *, bf16_ep: bool = True, draft: boo
             set_mmad_direction("n")
             set_fp32_mode()
             enable_fp8()
-            w_sh_slot = w_l1.next_write()
-            sw_sh_slot = sw_l1.next_write()
-            sh_sc_src = (
-                from_tensor(
-                    sz,
-                    dt.float8_e8m0,
-                    make_layout((KP // 64, 160, 2)),
-                    offset=core * (KP // 32) * 160,
-                    data_format="nd",
+            if d.const_expr(not routed_only):
+                w_sh_slot = w_l1.next_write()
+                sw_sh_slot = sw_l1.next_write()
+                sh_sc_src = (
+                    from_tensor(
+                        sz,
+                        dt.float8_e8m0,
+                        make_layout((KP // 64, 160, 2)),
+                        offset=core * (KP // 32) * 160,
+                        data_format="nd",
+                    )
+                    .permute(0, 2, 1)
+                    .flatten(0, 1)
                 )
-                .permute(0, 2, 1)
-                .flatten(0, 1)
-            )
-            mem_copy(tile_slice(sw_sh_slot, (KP // 32, 160), (0, 0)), sh_sc_src, options=copy_options(l2_cache_ctl=4))
-            sf_share = tile_slice(sw_l1.next_read(), (KP // 32, 160), (0, 0))
-            mem_copy(
-                from_tensor(w_sh_slot, dt.uint8, make_layout((160 * KP,)), data_format="nd"),
-                from_tensor(z, dt.uint8, make_layout((160 * KP,)), offset=core * 160 * KP),
-                options=copy_options(l2_cache_ctl=4),
-            )
-            w_sh_cur = from_tensor(w_l1.next_read(), dt.float8_e4m3fn, make_layout((160, KP)))
-            sh_q_ready.wait(PIPE.S)
-            a_l1_fp8 = from_tensor(a_l1_dn, dt.float8_e4m3fn, make_layout((16, KP)))
-            mem_copy(a_l1_fp8[:t_dim, None], q_s.view(dtype=dt.float8_e4m3fn))
-            mem_copy(sa_l1[:t_dim, None], sf_s.view(dtype=dt.float8_e8m0))
-            mem_copy(ax_fp8, a_l1_fp8, options=copy_options(mx_scale=tile_slice(sa_l1, (16, KP // 32), (0, 0))))
-            ax_sh = ax_fp8
-            for side in range(2):
-                bx_sw = from_tensor(bx_fp4.next_write(), dt.float8_e4m3fn, make_layout((80, KP)))
                 mem_copy(
-                    bx_sw,
-                    tile_slice(w_sh_cur, (80, KP), (side, 0)),
-                    options=copy_options(mx_scale=tile_slice(sf_share, (KP // 32, 80), (0, side))),
+                    tile_slice(sw_sh_slot, (KP // 32, 160), (0, 0)), sh_sc_src, options=copy_options(l2_cache_ctl=4)
                 )
-                bx_sr = from_tensor(bx_fp4.next_read(), dt.float8_e4m3fn, make_layout((80, KP)))
-                acc_sw = tile_slice(acc_c.next_write(), (16, 80), (0, 0))
-                matmul(acc_sw, ax_sh, bx_sr, init=True, mx_mode=True, unit_flag=3)
-                d_off = core * 160 + side * 80
+                sf_share = tile_slice(sw_l1.next_read(), (KP // 32, 160), (0, 0))
                 mem_copy(
-                    shared[:t_dim, d_off : d_off + 80],
-                    tile_slice(acc_c.next_read(), (16, 80), (0, 0))[:t_dim, None],
-                    options=copy_options(unit_flag=3),
+                    from_tensor(w_sh_slot, dt.uint8, make_layout((160 * KP,)), data_format="nd"),
+                    from_tensor(z, dt.uint8, make_layout((160 * KP,)), offset=core * 160 * KP),
+                    options=copy_options(l2_cache_ctl=4),
                 )
+                w_sh_cur = from_tensor(w_l1.next_read(), dt.float8_e4m3fn, make_layout((160, KP)))
+                sh_q_ready.wait(PIPE.S)
+                a_l1_fp8 = from_tensor(a_l1_dn, dt.float8_e4m3fn, make_layout((16, KP)))
+                mem_copy(a_l1_fp8[:t_dim, None], q_s.view(dtype=dt.float8_e4m3fn))
+                mem_copy(sa_l1[:t_dim, None], sf_s.view(dtype=dt.float8_e8m0))
+                mem_copy(ax_fp8, a_l1_fp8, options=copy_options(mx_scale=tile_slice(sa_l1, (16, KP // 32), (0, 0))))
+                ax_sh = ax_fp8
+                for side in range(2):
+                    bx_sw = from_tensor(bx_fp4.next_write(), dt.float8_e4m3fn, make_layout((80, KP)))
+                    mem_copy(
+                        bx_sw,
+                        tile_slice(w_sh_cur, (80, KP), (side, 0)),
+                        options=copy_options(mx_scale=tile_slice(sf_share, (KP // 32, 80), (0, side))),
+                    )
+                    bx_sr = from_tensor(bx_fp4.next_read(), dt.float8_e4m3fn, make_layout((80, KP)))
+                    acc_sw = tile_slice(acc_c.next_write(), (16, 80), (0, 0))
+                    matmul(acc_sw, ax_sh, bx_sr, init=True, mx_mode=True, unit_flag=3)
+                    d_off = core * 160 + side * 80
+                    mem_copy(
+                        shared[:t_dim, d_off : d_off + 80],
+                        tile_slice(acc_c.next_read(), (16, 80), (0, 0))[:t_dim, None],
+                        options=copy_options(unit_flag=3),
+                    )
             if d.const_expr(use_dn_pramp):
                 cube_sync_notify(PIPE.MTE1, PIPE.MTE2, 1)
                 cube_sync_wait(PIPE.MTE1, PIPE.MTE2, 1)
@@ -2045,13 +2048,15 @@ def build_fp4_moe_body(config: FP4MoEConfig, *, bf16_ep: bool = True, draft: boo
                 _build_fp4_dedup_meta(ids, prob, meta_gm, target_aiv=60)
                 set_ctrl(ctrl_g)
                 vec_pipe_barrier(PIPE.MTE3)
-            _phase_sh_w13_24c(x_mx8, sx_mx8, a, sa, gu_s_part)
-            sh13_done = BlockSync("all_cube_to_vec", flag_id=sync_contract.STANDALONE_FP4_SH13_READY)
-            sh13_done.arrive(PIPE.FIXPIPE)
+            if d.const_expr(not routed_only):
+                _phase_sh_w13_24c(x_mx8, sx_mx8, a, sa, gu_s_part)
+                sh13_done = BlockSync("all_cube_to_vec", flag_id=sync_contract.STANDALONE_FP4_SH13_READY)
+                sh13_done.arrive(PIPE.FIXPIPE)
             fence = BlockSync("all_vec_to_cube", flag_id=sync_contract.STANDALONE_FP4_UP_READY)
             fence.arrive(PIPE.MTE3)
             fence.wait(PIPE.S)
-            sh13_done.wait(PIPE.S)
+            if d.const_expr(not routed_only):
+                sh13_done.wait(PIPE.S)
             onchip_rewind()
 
         sh_q_ready = BlockSync(
@@ -2104,7 +2109,8 @@ def build_fp4_moe_body(config: FP4MoEConfig, *, bf16_ep: bool = True, draft: boo
             if lane_v == 0:
                 # lane==0 owns ep_ub (L0C->UB) exclusively; consume t9a/t9b cleanly for infinite replay safety,
                 # zero UB touched here -> enters DOWN immediately at UP Wave B end while lane==1 runs SwiGLU Wave B!
-                sh_q_ready.arrive(PIPE.MTE3)
+                if d.const_expr(not routed_only):
+                    sh_q_ready.arrive(PIPE.MTE3)
                 transfer9_a.wait(PIPE.S)
                 transfer10_a.arrive(PIPE.MTE3)
                 transfer9_b.wait(PIPE.S)
@@ -2113,39 +2119,43 @@ def build_fp4_moe_body(config: FP4MoEConfig, *, bf16_ep: bool = True, draft: boo
                 # lane==1 has a completely separate physical 256 KB UB -> ZERO collision with AIC L0C->UB ep_ub!
                 ctrl = get_ctrl()
                 set_ctrl(ctrl & ~((1 << 60) | (1 << 48)))
-                if core_v < t_dim:
-                    p_ub_s = Buffer(MemLoc.UB, dt.float32, make_layout((4, N_UP)))
-                    src_s = Buffer(MemLoc.UB, dt.bfloat16, make_layout((640,)))
-                    dest_s = Buffer(MemLoc.UB, dt.float8_e4m3fn, make_layout((KP,)))
-                    scale_s = Buffer(MemLoc.UB, dt.uint8, make_layout((32,)))
-                    for ks in d.range(4):
-                        mem_copy(
-                            p_ub_s[ks : ks + 1, None], gu_s_part[ks * t_dim + core_v : ks * t_dim + core_v + 1, None]
-                        )
-                    vec_pipe_barrier(PIPE.ALL)
-                    p_f = p_ub_s.reshape(4 * N_UP)
-                    with vf(mode="simd"):
-                        m64 = reg.full_mask()
-                        for k in d.range(9, unroll=9):
-                            off = k * 64
-                            s0 = reg.vadd(reg.vload(p_f, off), reg.vload(p_f, N_UP + off), mask=m64)
-                            s1 = reg.vadd(reg.vload(p_f, 2 * N_UP + off), reg.vload(p_f, 3 * N_UP + off), mask=m64)
-                            reg.vstore_pack(
-                                src_s,
-                                off,
-                                reg.vcast(reg.vadd(s0, s1, mask=m64), dt.bfloat16, mask=m64, rounding=RoundingMode.RN),
-                                m64,
-                                pack_mode=reg.PackMode.B32_TO_B16,
+                if d.const_expr(not routed_only):
+                    if core_v < t_dim:
+                        p_ub_s = Buffer(MemLoc.UB, dt.float32, make_layout((4, N_UP)))
+                        src_s = Buffer(MemLoc.UB, dt.bfloat16, make_layout((640,)))
+                        dest_s = Buffer(MemLoc.UB, dt.float8_e4m3fn, make_layout((KP,)))
+                        scale_s = Buffer(MemLoc.UB, dt.uint8, make_layout((32,)))
+                        for ks in d.range(4):
+                            mem_copy(
+                                p_ub_s[ks : ks + 1, None],
+                                gu_s_part[ks * t_dim + core_v : ks * t_dim + core_v + 1, None],
                             )
-                        reg.vmem_bar(mode="vst_vld")
-                    activate(src_s, dest_s, scale_s, None, 1.0, 2 if draft else 0)
-                    mem_copy(from_tensor(q_s, dt.float8_e4m3fn, make_layout((KP,)), offset=core_v * KP), dest_s)
-                    mem_copy(
-                        from_tensor(sf_s, dt.uint8, make_layout((KP // 32,)), offset=core_v * (KP // 32)),
-                        scale_s[: KP // 32],
-                    )
-                    vec_pipe_barrier(PIPE.MTE3)
-                sh_q_ready.arrive(PIPE.MTE3)
+                        vec_pipe_barrier(PIPE.ALL)
+                        p_f = p_ub_s.reshape(4 * N_UP)
+                        with vf(mode="simd"):
+                            m64 = reg.full_mask()
+                            for k in d.range(9, unroll=9):
+                                off = k * 64
+                                s0 = reg.vadd(reg.vload(p_f, off), reg.vload(p_f, N_UP + off), mask=m64)
+                                s1 = reg.vadd(reg.vload(p_f, 2 * N_UP + off), reg.vload(p_f, 3 * N_UP + off), mask=m64)
+                                reg.vstore_pack(
+                                    src_s,
+                                    off,
+                                    reg.vcast(
+                                        reg.vadd(s0, s1, mask=m64), dt.bfloat16, mask=m64, rounding=RoundingMode.RN
+                                    ),
+                                    m64,
+                                    pack_mode=reg.PackMode.B32_TO_B16,
+                                )
+                            reg.vmem_bar(mode="vst_vld")
+                        activate(src_s, dest_s, scale_s, None, 1.0, 2 if draft else 0)
+                        mem_copy(from_tensor(q_s, dt.float8_e4m3fn, make_layout((KP,)), offset=core_v * KP), dest_s)
+                        mem_copy(
+                            from_tensor(sf_s, dt.uint8, make_layout((KP // 32,)), offset=core_v * (KP // 32)),
+                            scale_s[: KP // 32],
+                        )
+                        vec_pipe_barrier(PIPE.MTE3)
+                    sh_q_ready.arrive(PIPE.MTE3)
 
                 meta_ub = Buffer(MemLoc.UB, dt.int32, make_layout((DEDUP_META_I32,)))
                 src_ub = Buffer(MemLoc.UB, dt.bfloat16, make_layout((S_VAL + 1, N_UP)))
