@@ -1,0 +1,163 @@
+"""Hardware flag registry from RFC 3.3. Reuse requires the documented stage fence.
+
+Front-end arrival 10 is consumed by MLA. Front-end and MLA retain the sync
+allocator. After the global MLA fence, W4A may reuse the low flags. W4A resets
+the allocator before FP4. FP4 keeps it alive through the W4B entry fence.
+Flags 13 through 15 are unassigned in the fused path.
+"""
+
+from types import MappingProxyType
+
+FLAG_0 = 0
+FLAG_1 = 1
+FLAG_2 = 2
+FLAG_3 = 3
+FLAG_4 = 4
+FLAG_5 = 5
+FLAG_6 = 6
+FLAG_7 = 7
+FLAG_8 = 8
+FLAG_9 = 9
+FLAG_10 = 10
+FLAG_11 = 11
+FLAG_12 = 12
+FLAG_13 = 13
+FLAG_14 = 14
+FLAG_15 = 15
+
+FLAG_IDS = (
+    FLAG_0,
+    FLAG_1,
+    FLAG_2,
+    FLAG_3,
+    FLAG_4,
+    FLAG_5,
+    FLAG_6,
+    FLAG_7,
+    FLAG_8,
+    FLAG_9,
+    FLAG_10,
+    FLAG_11,
+    FLAG_12,
+    FLAG_13,
+    FLAG_14,
+    FLAG_15,
+)
+FRONT_QKV = FLAG_8
+FRONT_Q_NORM = FLAG_9
+FRONT_MLA_ARRIVE = FLAG_10
+MLA_ADDR_BAR = FLAG_9
+MLA_FRONT_ARRIVE = FRONT_MLA_ARRIVE
+
+W4A_DMA_EVENT = FLAG_5  # Intra-pipe notification, separate from BlockSync.
+W4A_S1_V2C = FLAG_0
+W4A_S2_C2V = FLAG_1
+W4A_S3_V2C = FLAG_2
+W4A_X_FP4 = FLAG_4
+W4A_SH13 = FLAG_5
+W4A_META = FLAG_6
+W4A_S2_V2V = FLAG_8
+W4A_S5_A = W4A_N1_META = FLAG_9
+W4A_S5_B = FLAG_10
+W4A_S5_C = FLAG_11
+W4A_N1_GATE_INPUT_READY = W4A_S1_V2C
+W4A_N1_GATE_LOGITS = W4A_S2_C2V
+W4A_N1_SHARED_INPUT_READY = W4A_S3_V2C
+
+FP4_GATE_LOGITS = FLAG_8
+FP4_UP_INPUT_READY = W4A_META
+FP4_SH_Q_READY = FLAG_0
+FP4_T9A = FLAG_1
+FP4_T10A = FLAG_3
+FP4_T10B = FLAG_4
+FP4_T9B = FLAG_5
+FP4_DOWN_W0 = FLAG_11
+FP4_DOWN_READY = FLAG_12
+
+W4B_AR_A = FLAG_3
+W4B_AR_B = FLAG_4
+W4B_AR_C = FLAG_5
+W4B_DOWN_AIC2VEC = FLAG_7
+W4B_P8_SYNC = FLAG_11
+
+# Standalone kernels may reuse the same numbers in different lifetimes.
+STANDALONE_FP4_ACTIVATION_READY = FLAG_1
+STANDALONE_FP4_T10B = FLAG_2
+STANDALONE_FP4_SH13_READY = FLAG_5
+STANDALONE_FP4_UP_READY = FP4_UP_INPUT_READY
+STANDALONE_FP4_META_READY = FLAG_7
+STANDALONE_FP4_T9A = FLAG_9
+STANDALONE_FP4_T10A = FLAG_10
+STANDALONE_FP4_SH_Q_READY = FLAG_11
+STANDALONE_FP4_DOWN_W0_READY = FLAG_14
+STANDALONE_FP4_T9B = FLAG_15
+W4B_STANDALONE_C2V = FLAG_12
+W4B_STANDALONE_P8_SYNC = FLAG_13
+
+STANDALONE_CONSUMER_SCORE_READY = FLAG_5
+STANDALONE_COMPRESS_PROJECTION_READY = FLAG_10
+STANDALONE_SOURCE_INDEX_READY = FLAG_12
+STANDALONE_SOURCE_LATENT_CUBE_READY = FLAG_13
+STANDALONE_SOURCE_LATENT_VEC_READY = FLAG_14
+STANDALONE_MXFP8_CONTEXT_READY = FLAG_8
+STANDALONE_MHC_REDUCE_READY = FLAG_0
+STANDALONE_HC_REDUCE_READY = FLAG_0
+STANDALONE_HC_GATE_READY = FLAG_1
+
+DRAFT_CTX_FC_DONE = FLAG_7
+DRAFT_CTX_QUANT_READY = FLAG_8
+MARKOV_EMB_READY = FLAG_2
+MARKOV_REDUCE_SYNC = FLAG_3
+MARKOV_NEXT_SYNC = FLAG_4
+LMHEAD_GREEDY_STRIPES = (FLAG_0, FLAG_1, FLAG_2, FLAG_3)
+
+STAGE_FLAGS = MappingProxyType(
+    {
+        "front": (FRONT_QKV, FRONT_Q_NORM, FRONT_MLA_ARRIVE),
+        "mla": (MLA_ADDR_BAR, MLA_FRONT_ARRIVE),
+        "w4a": (
+            W4A_S1_V2C,
+            W4A_S2_C2V,
+            W4A_S3_V2C,
+            W4A_X_FP4,
+            W4A_SH13,
+            W4A_META,
+            W4A_S2_V2V,
+            W4A_S5_A,
+            W4A_S5_B,
+            W4A_S5_C,
+        ),
+        "fp4": (FP4_SH_Q_READY, FP4_T9A, FP4_T10A, FP4_T10B, FP4_T9B, FP4_DOWN_W0, FP4_DOWN_READY),
+        "w4b": (W4B_AR_A, W4B_AR_B, W4B_AR_C, W4B_DOWN_AIC2VEC, W4B_P8_SYNC),
+        "fp4_standalone": (
+            STANDALONE_FP4_ACTIVATION_READY,
+            STANDALONE_FP4_T10B,
+            STANDALONE_FP4_SH13_READY,
+            STANDALONE_FP4_UP_READY,
+            STANDALONE_FP4_META_READY,
+            FP4_GATE_LOGITS,
+            STANDALONE_FP4_T9A,
+            STANDALONE_FP4_T10A,
+            STANDALONE_FP4_SH_Q_READY,
+            STANDALONE_FP4_DOWN_W0_READY,
+            STANDALONE_FP4_T9B,
+        ),
+        "w4b_standalone": (W4B_STANDALONE_C2V, W4B_STANDALONE_P8_SYNC),
+        "consumer_standalone": (STANDALONE_CONSUMER_SCORE_READY,),
+        "compress_standalone": (STANDALONE_COMPRESS_PROJECTION_READY,),
+        "source_standalone": (
+            STANDALONE_SOURCE_INDEX_READY,
+            STANDALONE_SOURCE_LATENT_CUBE_READY,
+            STANDALONE_SOURCE_LATENT_VEC_READY,
+        ),
+        "mxfp8_standalone": (STANDALONE_MXFP8_CONTEXT_READY,),
+        "mhc_standalone": (STANDALONE_MHC_REDUCE_READY,),
+        "hc_standalone": (
+            STANDALONE_HC_REDUCE_READY,
+            STANDALONE_HC_GATE_READY,
+        ),
+        "draft_context_standalone": (DRAFT_CTX_FC_DONE, DRAFT_CTX_QUANT_READY),
+        "markov_standalone": (MARKOV_EMB_READY, MARKOV_REDUCE_SYNC, MARKOV_NEXT_SYNC),
+        "lmhead_greedy_standalone": LMHEAD_GREEDY_STRIPES,
+    }
+)

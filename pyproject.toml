@@ -1,0 +1,54 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ascend-dsv41-kernels"
+dynamic = ["version"]
+description = "Ascend TP8 decode kernels for DeepSeek-V4.1"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["torch", "torch-npu", "triton", "cannbotdsl"]
+
+[tool.hatch.version]
+path = "src/dsv41_kernels/version.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dsv41_kernels"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+exclude = []
+
+[tool.ruff.lint]
+select = ["E", "F", "UP", "B", "SIM", "I", "G"]
+ignore = ["F405", "F403", "E731", "B905", "B007", "UP032", "B904", "SIM108", "SIM102"]
+
+[tool.ruff.format]
+docstring-code-format = true
+line-ending = "lf"
+
+[tool.mypy]
+python_version = "3.10"
+warn_unused_configs = true
+disable_error_code = ["annotation-unchecked"]
+mypy_path = "src"
+# RFC 7.1 checks host interfaces. Device DSL annotations are compiler intrinsics.
+files = [
+    "src/dsv41_kernels/version.py",
+    "src/dsv41_kernels/abi.py",
+    "src/dsv41_kernels/comm/config.py",
+    "src/dsv41_kernels/attention/config.py",
+    "src/dsv41_kernels/moe/config.py",
+    "src/dsv41_kernels/fused_layer/spec.py",
+]
+follow_imports = "silent"
+
+[[tool.mypy.overrides]]
+module = ["torch_npu.*", "cannbotdsl.*", "triton.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
