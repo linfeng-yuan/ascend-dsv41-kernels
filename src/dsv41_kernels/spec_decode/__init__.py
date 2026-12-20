@@ -4,6 +4,16 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from .adapters import (
+        prepare_markov_weights_cached,
+        try_project_draft_context,
+        try_run_rejection_prefix,
+        try_store_draft_context_kv,
+        try_tp8_lmhead_projection,
+        validate_decode_graph_outputs,
+        validate_mx_linear_tensors,
+        weight_identity,
+    )
     from .draft_context import pack_draft_fc, run_draft_context_fused
     from .draft_embed_hc import run_draft_embedding_hc5
     from .dspark_glue import (
@@ -48,6 +58,14 @@ __all__ = [
     "collapse_with_aux",
     "draft_counts",
     "write_padding",
+    "weight_identity",
+    "try_tp8_lmhead_projection",
+    "validate_mx_linear_tensors",
+    "try_project_draft_context",
+    "try_store_draft_context_kv",
+    "prepare_markov_weights_cached",
+    "try_run_rejection_prefix",
+    "validate_decode_graph_outputs",
 ]
 
 
@@ -97,4 +115,15 @@ def __getattr__(name: str) -> Any:
         "write_padding",
     ):
         return getattr(import_module(".dspark_glue", __name__), name)
+    if name in (
+        "weight_identity",
+        "try_tp8_lmhead_projection",
+        "validate_mx_linear_tensors",
+        "try_project_draft_context",
+        "try_store_draft_context_kv",
+        "prepare_markov_weights_cached",
+        "try_run_rejection_prefix",
+        "validate_decode_graph_outputs",
+    ):
+        return getattr(import_module(".adapters", __name__), name)
     raise AttributeError(name)

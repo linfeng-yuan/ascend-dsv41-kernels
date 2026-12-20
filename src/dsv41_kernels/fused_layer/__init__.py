@@ -5,6 +5,16 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from .adapters import bind_w4a_inputs as bind_w4a_inputs
+    from .adapters import engram_gate_hc as engram_gate_hc
+    from .adapters import initial_hc_pre_norm as initial_hc_pre_norm
+    from .adapters import is_valid_engram_post as is_valid_engram_post
+    from .adapters import launch_fused_layer as launch_fused_layer
+    from .adapters import make_mhc_outputs as make_mhc_outputs
+    from .adapters import prepare_fused_layer_launch as prepare_fused_layer_launch
+    from .adapters import try_hc_boot as try_hc_boot
+    from .adapters import validate_engram_gate_inputs as validate_engram_gate_inputs
+    from .adapters import validate_mhc_tensors as validate_mhc_tensors
     from .compose import compile_fused_decode_layer as compile_fused_decode_layer
     from .compose import fused_decode_layer as fused_decode_layer
     from .hc_pre_norm import run_gate_hc_tail_collapse as run_gate_hc_tail_collapse
@@ -49,6 +59,16 @@ _EXPORTS = {
     "run_hc_boot": "hc_pre_norm",
     "run_gate_hc_tail_collapse": "hc_pre_norm",
     "run_mhc_into": "mhc",
+    "make_mhc_outputs": "adapters",
+    "initial_hc_pre_norm": "adapters",
+    "is_valid_engram_post": "adapters",
+    "validate_engram_gate_inputs": "adapters",
+    "engram_gate_hc": "adapters",
+    "try_hc_boot": "adapters",
+    "bind_w4a_inputs": "adapters",
+    "validate_mhc_tensors": "adapters",
+    "prepare_fused_layer_launch": "adapters",
+    "launch_fused_layer": "adapters",
 }
 __all__ = list(_EXPORTS)
 

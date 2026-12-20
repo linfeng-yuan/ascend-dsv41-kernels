@@ -5,6 +5,28 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from .adapters import bind_c2_decode_tensors as bind_c2_decode_tensors
+    from .adapters import build_opt41_replay_plan as build_opt41_replay_plan
+    from .adapters import byte_plane as byte_plane
+    from .adapters import can_use_qli_decode_table as can_use_qli_decode_table
+    from .adapters import get_or_build_qli_table as get_or_build_qli_table
+    from .adapters import native_cache_supported as native_cache_supported
+    from .adapters import prepare_decode_index_weights_cached as prepare_decode_index_weights_cached
+    from .adapters import prepare_decode_qkv_buffers as prepare_decode_qkv_buffers
+    from .adapters import prepare_decode_qkv_weights_cached as prepare_decode_qkv_weights_cached
+    from .adapters import run_draft_swa_inputs_checked as run_draft_swa_inputs_checked
+    from .adapters import run_native_smla_plan_checked as run_native_smla_plan_checked
+    from .adapters import run_qkv_source_consumer_checked as run_qkv_source_consumer_checked
+    from .adapters import run_short_candidate_source_checked as run_short_candidate_source_checked
+    from .adapters import run_source_cache_publish_checked as run_source_cache_publish_checked
+    from .adapters import try_compress_c2_decode as try_compress_c2_decode
+    from .adapters import try_copy_qli_plan as try_copy_qli_plan
+    from .adapters import try_project_c2_t6 as try_project_c2_t6
+    from .adapters import try_publish_full_index as try_publish_full_index
+    from .adapters import try_run_native_qsmla as try_run_native_qsmla
+    from .adapters import try_run_qsli_consumer as try_run_qsli_consumer
+    from .adapters import validate_c1_source_projection as validate_c1_source_projection
+    from .adapters import validate_opt41_replay_key_tensors as validate_opt41_replay_key_tensors
     from .c2_compress import project_t6 as project_t6
     from .c2_compress import run_c2_compress as run_c2_compress
     from .config import AttentionKernelConfig as AttentionKernelConfig
@@ -77,6 +99,28 @@ _EXPORTS = {
     "gather_rope_rows": "rope_rows",
     "run_draft_swa_inputs5": "draft_swa_inputs",
     "quantize_mxfp4_indexer": "indexer_mxfp4",
+    "try_project_c2_t6": "adapters",
+    "prepare_decode_qkv_weights_cached": "adapters",
+    "prepare_decode_index_weights_cached": "adapters",
+    "prepare_decode_qkv_buffers": "adapters",
+    "byte_plane": "adapters",
+    "run_qkv_source_consumer_checked": "adapters",
+    "run_source_cache_publish_checked": "adapters",
+    "run_short_candidate_source_checked": "adapters",
+    "try_publish_full_index": "adapters",
+    "try_run_qsli_consumer": "adapters",
+    "native_cache_supported": "adapters",
+    "try_run_native_qsmla": "adapters",
+    "run_draft_swa_inputs_checked": "adapters",
+    "run_native_smla_plan_checked": "adapters",
+    "get_or_build_qli_table": "adapters",
+    "try_copy_qli_plan": "adapters",
+    "bind_c2_decode_tensors": "adapters",
+    "try_compress_c2_decode": "adapters",
+    "validate_opt41_replay_key_tensors": "adapters",
+    "build_opt41_replay_plan": "adapters",
+    "can_use_qli_decode_table": "adapters",
+    "validate_c1_source_projection": "adapters",
 }
 __all__ = list(_EXPORTS)
 
