@@ -43,7 +43,7 @@ def _w4b_tensor_specs(spec: FusedLayerSpec) -> tuple:
     )
 
     if spec.back_end is not BackEndKind.W4A_N1_FULL:
-        return (None,) * 27
+        return (*(None,) * 25, dt.float32, dt.float32)
     rows = spec.num_tokens
     experts = DSPARK_EXPERTS if rows == 5 else TARGET_EXPERTS
     routes = DSPARK_ROUTES if rows == 5 else TARGET_ROUTES
@@ -122,10 +122,10 @@ def compile_fused_decode_layer(spec: FusedLayerSpec):
     rows = spec.num_tokens
     ori_width = 256 if rows == 5 else 128
     addr_mode = "compact32" if has_cmp else "swa32"
-    projection_specs = (None,) * 21
+    projection_specs = (*(None,) * 18, dt.int64, dt.float32, dt.float32)
     short_specs = (None,) * 5
     projection = short_consumer = mla = fp4 = w4b = None
-    mla_specs = (None,) * 16
+    mla_specs = (*(None,) * 13, dt.float32, dt.int32, None)
     if has_mla:
         mla = build_mla_decode_stage(has_cmp, addr_mode, wait_front_event=has_r21)
         original = mla_tensor_specs(has_cmp, True, has_cmp, False, addr_mode)
@@ -798,6 +798,8 @@ def fused_decode_layer(
         raise ValueError("MoE bindings must match the selected back-end stage")
     if moe_bundle is not None:
         args += _tensor_fields(moe_bundle.head)
+    else:
+        args += (0.0,)
     expert_output = None
     next_mhc = None
     if spec.back_end is BackEndKind.W4A_N1_FULL:
@@ -821,6 +823,8 @@ def fused_decode_layer(
             next_mhc = next_y
         else:
             expert_output = moe_bundle.body.out
+    else:
+        args += (0.0, 0.0)
 
     if spec.front_end is FrontEndKind.R21_MLA:
         if not isinstance(front_bundle, R21FrontBundle):
@@ -853,6 +857,8 @@ def fused_decode_layer(
             if getattr(mla_args, field.name) is not None
             and not (is_short and field.name in ("query", "cmp_indices", "cmp_lengths"))
         )
+    else:
+        args += (0.0, 0)
     if isinstance(front_bundle, R21FrontBundle):
         args += _tensor_fields(front_bundle)
     elif isinstance(front_bundle, ConsumerShortFrontBundle):
@@ -864,6 +870,8 @@ def fused_decode_layer(
             front_bundle.indices,
             front_bundle.lengths,
         )
+    else:
+        args += (0, 0.0, 0.0)
 
     wait_for_ubmem_producer()
     compile_fused_decode_layer(spec)(*args)

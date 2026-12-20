@@ -3380,7 +3380,7 @@ def w4a_tensor_specs(spec: FusedLayerSpec) -> tuple:
         dt.float32,
     ]
     if spec.back_end == BackEndKind.W4A_ONLY:
-        return (*base_specs, *((None,) * 14))
+        return (*base_specs, *((None,) * 6), dt.float32, *((None,) * 7))
     experts = DSPARK_EXPERTS if t_dim == 5 else TARGET_EXPERTS
     routes = DSPARK_ROUTES if t_dim == 5 else TARGET_ROUTES
     slices = spec.fp4_moe.slices
