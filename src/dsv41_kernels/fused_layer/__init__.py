@@ -8,6 +8,7 @@ if TYPE_CHECKING:
     from .compose import compile_fused_decode_layer as compile_fused_decode_layer
     from .compose import fused_decode_layer as fused_decode_layer
     from .hc_pre_norm import run_gate_hc_tail_collapse as run_gate_hc_tail_collapse
+    from .hc_pre_norm import run_hc_boot as run_hc_boot
     from .hc_pre_norm import run_initial_hc_pre_norm as run_initial_hc_pre_norm
     from .mhc import run_mhc_into as run_mhc_into
     from .spec import BackEndKind as BackEndKind
@@ -45,6 +46,7 @@ _EXPORTS = {
     "compile_fused_decode_layer": "compose",
     "fused_decode_layer": "compose",
     "run_initial_hc_pre_norm": "hc_pre_norm",
+    "run_hc_boot": "hc_pre_norm",
     "run_gate_hc_tail_collapse": "hc_pre_norm",
     "run_mhc_into": "mhc",
 }

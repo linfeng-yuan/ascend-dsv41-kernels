@@ -938,6 +938,89 @@ def run_initial_hc_pre_norm(
     return y_bf16, new_post, new_comb, new_pre
 
 
+def run_hc_boot(
+    source: torch.Tensor,
+    input_ids: torch.Tensor,
+    projection: torch.Tensor,
+    scale: torch.Tensor,
+    base: torch.Tensor,
+    gamma: torch.Tensor,
+    norm_eps: float,
+    hc_eps: float,
+    *,
+    num_tokens: int,
+    emit_qkv: bool,
+    initial_mode: int,
+    scratch: torch.Tensor,
+    supplied: torch.Tensor | None = None,
+    use_table: torch.Tensor | None = None,
+    image_base: int = 0,
+    image_count: int = 0,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]:
+    """Fuse token embedding / initial HC expand, image mask, HcPre, RMSNorm and optional MXFP8."""
+    if num_tokens not in SUPPORTED_TOKENS:
+        raise ValueError(f"Unsupported num_tokens={num_tokens}; expected one of {SUPPORTED_TOKENS}")
+    if initial_mode not in (1, 2, 3):
+        raise ValueError(f"Unsupported initial_mode={initial_mode}; expected 1, 2, or 3")
+    if input_ids.dtype not in (torch.int32, torch.int64):
+        raise TypeError("Expected int32 or int64 input_ids")
+    residual = source.new_empty((num_tokens, R_FIXED, H_FIXED))
+    pre_mix = source.new_empty((num_tokens, R_FIXED), dtype=torch.float32)
+    mask = input_ids.new_empty((num_tokens,), dtype=torch.bool)
+    y_bf16 = source.new_empty((num_tokens, H_FIXED))
+    new_pre = torch.empty_like(pre_mix)
+    new_post = torch.empty_like(pre_mix)
+    new_comb = pre_mix.new_empty((num_tokens, R_FIXED, R_FIXED))
+    fp8 = y_bf16.new_empty((num_tokens, H_FIXED), dtype=torch.float8_e4m3fn)
+    sf = y_bf16.new_empty((GEMM_SF_BYTES,), dtype=torch.uint8)
+    supplied_arg = y_bf16 if supplied is None else supplied
+    selector_arg = mask[:4].view(torch.int32) if use_table is None else use_table
+    program = compile_initial_hc_pre_norm(
+        num_tokens,
+        emit_qkv,
+        initial_mode,
+        input_ids.dtype == torch.int64,
+        image_base,
+        image_count,
+    )
+    program(
+        residual,
+        pre_mix,
+        projection.data,
+        scale.data,
+        base.data,
+        gamma.data,
+        scratch,
+        new_pre,
+        new_post,
+        new_comb,
+        y_bf16,
+        fp8,
+        sf,
+        source.data,
+        input_ids,
+        mask.view(torch.uint8),
+        supplied_arg,
+        selector_arg,
+        float(norm_eps),
+        float(hc_eps),
+    )
+    if emit_qkv:
+        gemm_sf = sf.view(torch.int16).view(GEMM_SF_COLS, GEMM_SF_UB_STRIDE).T[:num_tokens]
+        return residual, pre_mix, mask, y_bf16, new_pre, new_post, new_comb, fp8, gemm_sf
+    return residual, pre_mix, mask, y_bf16, new_pre, new_post, new_comb, None, None
+
+
 @cache
 def compile_gate_hc(with_post: bool = True):
     t_dim = 6
