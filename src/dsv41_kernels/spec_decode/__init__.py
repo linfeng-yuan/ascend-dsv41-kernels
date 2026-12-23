@@ -10,6 +10,7 @@ if TYPE_CHECKING:
         try_run_rejection_prefix,
         try_store_draft_context_kv,
         try_tp8_lmhead_projection,
+        try_tp8_mix_lmhead_projection,
         validate_decode_graph_outputs,
         validate_mx_linear_tensors,
         weight_identity,
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
         write_padding,
     )
     from .lmhead import pack_draft_mxfp8, pack_lmhead, run_tp8_lmhead
+    from .lmhead_mix import compile_mix_lmhead, run_tp8_mix_lmhead
     from .markov import pack_markov_weight, run_swa_plan5, run_tp8_dspark_markov_chain
     from .rejection_sampler import run_rejection_prefix
     from .step_staging import DraftStage, run_opt41_draft_staging, run_opt41_target_staging
@@ -36,6 +38,8 @@ __all__ = [
     "pack_lmhead",
     "pack_draft_mxfp8",
     "run_tp8_lmhead",
+    "compile_mix_lmhead",
+    "run_tp8_mix_lmhead",
     "run_draft_embedding_hc5",
     "run_draft_context_fused",
     "pack_draft_fc",
@@ -60,6 +64,7 @@ __all__ = [
     "write_padding",
     "weight_identity",
     "try_tp8_lmhead_projection",
+    "try_tp8_mix_lmhead_projection",
     "validate_mx_linear_tensors",
     "try_project_draft_context",
     "try_store_draft_context_kv",
@@ -76,6 +81,8 @@ def __getattr__(name: str) -> Any:
         "run_tp8_lmhead",
     ):
         return getattr(import_module(".lmhead", __name__), name)
+    if name in ("compile_mix_lmhead", "run_tp8_mix_lmhead"):
+        return getattr(import_module(".lmhead_mix", __name__), name)
     if name in ("run_draft_embedding_hc5",):
         return getattr(import_module(".draft_embed_hc", __name__), name)
     if name in (
@@ -118,6 +125,7 @@ def __getattr__(name: str) -> Any:
     if name in (
         "weight_identity",
         "try_tp8_lmhead_projection",
+        "try_tp8_mix_lmhead_projection",
         "validate_mx_linear_tensors",
         "try_project_draft_context",
         "try_store_draft_context_kv",

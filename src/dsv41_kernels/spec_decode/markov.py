@@ -660,6 +660,8 @@ def run_swa_plan5(
     previous: torch.Tensor | None = None,
     temperature: torch.Tensor | None = None,
     seeds: torch.Tensor | None = None,
+    meta_out: torch.Tensor | None = None,
+    noise_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Write five SWA rows and one 1024-element plan, optionally generating sampling noise.
 
@@ -728,8 +730,8 @@ def run_swa_plan5(
     for t in operands:
         check_tensor(t)
     nreq = min(cache_rows, temperature.numel(), seeds.numel())
-    meta = slots.new_empty(8, dtype=torch.int32)
-    noise = slots.new_empty((S, C), dtype=torch.float32)
+    meta = slots.new_empty(8, dtype=torch.int32) if meta_out is None else meta_out
+    noise = slots.new_empty((S, C), dtype=torch.float32) if noise_out is None else noise_out
     _opt65_swa_plan5[(52,)](
         *args, *operands, meta, noise, rank, nreq, cache_rows, True, has_auto_blockify_blacklist_op=True
     )

@@ -11,6 +11,7 @@ import cannbotdsl as d
 from cannbotdsl import (
     PIPE,
     Buffer,
+    Constexpr,
     Dim,
     MemLoc,
     Tensor,
@@ -29,6 +30,7 @@ from cannbotdsl import (
     dtypes as dt,
 )
 from cannbotdsl.lang import vf
+from cannbotdsl.lang.constexpr import range_constexpr
 from cannbotdsl.lang.jit import jit
 from cannbotdsl.ops import reg
 from cannbotdsl.ops.matmul import matmul
@@ -83,6 +85,7 @@ def _project(
     gap_u32: dt.int64,
     q_eps: dt.float32,
     kv_eps: dt.float32,
+    preloaded_qkv_chunks: Constexpr[int] = 0,
 ):
     rows = x_fp8.shape[0]
     x_sf_stride = x_sf.shape[0] // 160
@@ -94,60 +97,131 @@ def _project(
     if is_aic():
         nt = core // 2
         sp = core % 2
-        a1 = Buffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((16, 2560)))
-        sa1 = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((80, 16))).permute(1, 0)
-        b1 = RingBuffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((112, 512)), depth=5)
-        sb1 = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((80, 112)))
-        aa1 = RingBuffer(MemLoc.L0A, dt.float8_e4m3fn, make_layout((16, 256)), depth=2)
-        bb1 = RingBuffer(MemLoc.L0B, dt.float8_e4m3fn, make_layout((112, 256)), depth=2)
-        acc1 = Buffer(MemLoc.L0C, dt.float32, make_layout((16, 112)))
-        mem_copy(a1[:rows, None], tile_slice(x_fp8, (rows, 2560), (0, sp)))
-        x_sf_view = (
-            from_tensor(
-                x_sf,
-                dt.float8_e8m0,
-                make_layout((40, x_sf_stride, 2)),
-                offset=sp * 40 * x_sf_stride * 2,
-                data_format="nd",
+        if d.const_expr(preloaded_qkv_chunks > 0):
+            b1_pre = Buffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((preloaded_qkv_chunks, 112, 512)))
+            sb1 = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((80, 112)))
+            a1 = Buffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((16, 2560)))
+            sa1 = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((80, 16))).permute(1, 0)
+            aa1 = RingBuffer(MemLoc.L0A, dt.float8_e4m3fn, make_layout((16, 256)), depth=2)
+            bb1 = RingBuffer(MemLoc.L0B, dt.float8_e4m3fn, make_layout((112, 256)), depth=2)
+            acc1 = Buffer(MemLoc.L0C, dt.float32, make_layout((16, 112)))
+            if d.const_expr(preloaded_qkv_chunks < 5):
+                b1_tail = RingBuffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((112, 512)), depth=5 - preloaded_qkv_chunks)
+                for kc_t in d.range(preloaded_qkv_chunks, 5, unroll=5 - preloaded_qkv_chunks):
+                    src_t = from_tensor(w_qkv_nz, dt.uint8, make_layout((112 * 512,)), offset=(core * 5 + kc_t) * 112 * 512)
+                    mem_copy(
+                        from_tensor(b1_tail.next_write(), dt.uint8, make_layout((112 * 512,)), data_format="nd"),
+                        src_t,
+                        options=copy_options(l2_cache_ctl=4),
+                    )
+            mem_copy(a1[:rows, None], tile_slice(x_fp8, (rows, 2560), (0, sp)))
+            x_sf_view = (
+                from_tensor(
+                    x_sf,
+                    dt.float8_e8m0,
+                    make_layout((40, x_sf_stride, 2)),
+                    offset=sp * 40 * x_sf_stride * 2,
+                    data_format="nd",
+                )
+                .permute(0, 2, 1)
+                .flatten(0, 1)
             )
-            .permute(0, 2, 1)
-            .flatten(0, 1)
-        )
-        mem_copy(sa1.permute(1, 0)[None, :rows], x_sf_view[None, :rows])
-        mem_copy(
-            sb1.permute(1, 0),
-            from_tensor(
-                ws_qkv_32.view(dtype=dt.float8_e8m0),
-                dt.float8_e8m0,
-                make_layout((112, 80)),
-                offset=core * 112 * 80,
-                data_format="nd",
-            ),
-            options=copy_options(l2_cache_ctl=4),
-        )
-        y1 = from_tensor(acc1, dt.float32, make_layout((16, 112)))
-        for kc in d.range(5, unroll=5):
-            src_1d = from_tensor(w_qkv_nz, dt.uint8, make_layout((112 * 512,)), offset=(core * 5 + kc) * 112 * 512)
+            mem_copy(sa1.permute(1, 0)[None, :rows], x_sf_view[None, :rows])
+            y1 = from_tensor(acc1, dt.float32, make_layout((16, 112)))
+            for kc in d.range(preloaded_qkv_chunks, unroll=preloaded_qkv_chunks):
+                w_rd = from_tensor(b1_pre, dt.float8_e4m3fn, make_layout((112, 512)), offset=kc * 112 * 512)
+                for s in d.range(2, unroll=2):
+                    step = kc * 2 + s
+                    left, right = aa1.next_write(), bb1.next_write()
+                    mem_copy(
+                        left,
+                        tile_slice(a1, (16, 256), (0, step)),
+                        options=copy_options(mx_scale=tile_slice(sa1, (16, 8), (0, step))),
+                    )
+                    mem_copy(
+                        right,
+                        tile_slice(w_rd, (112, 256), (0, s)),
+                        options=copy_options(mx_scale=tile_slice(sb1, (8, 112), (step, 0))),
+                    )
+                    y1 = matmul(
+                        y1, left, right, init=(step == 0), mx_mode=True, unit_flag=dt.int32(3 if step == 9 else 2)
+                    )
+            if d.const_expr(preloaded_qkv_chunks < 5):
+                for kc in d.range(preloaded_qkv_chunks, 5, unroll=5 - preloaded_qkv_chunks):
+                    w_rd = b1_tail.next_read()
+                    for s in d.range(2, unroll=2):
+                        step = kc * 2 + s
+                        left, right = aa1.next_write(), bb1.next_write()
+                        mem_copy(
+                            left,
+                            tile_slice(a1, (16, 256), (0, step)),
+                            options=copy_options(mx_scale=tile_slice(sa1, (16, 8), (0, step))),
+                        )
+                        mem_copy(
+                            right,
+                            tile_slice(w_rd, (112, 256), (0, s)),
+                            options=copy_options(mx_scale=tile_slice(sb1, (8, 112), (step, 0))),
+                        )
+                        y1 = matmul(
+                            y1, left, right, init=(step == 0), mx_mode=True, unit_flag=dt.int32(3 if step == 9 else 2)
+                        )
+        else:
+            a1 = Buffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((16, 2560)))
+            sa1 = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((80, 16))).permute(1, 0)
+            b1 = RingBuffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((112, 512)), depth=5)
+            sb1 = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((80, 112)))
+            aa1 = RingBuffer(MemLoc.L0A, dt.float8_e4m3fn, make_layout((16, 256)), depth=2)
+            bb1 = RingBuffer(MemLoc.L0B, dt.float8_e4m3fn, make_layout((112, 256)), depth=2)
+            acc1 = Buffer(MemLoc.L0C, dt.float32, make_layout((16, 112)))
+            mem_copy(a1[:rows, None], tile_slice(x_fp8, (rows, 2560), (0, sp)))
+            x_sf_view = (
+                from_tensor(
+                    x_sf,
+                    dt.float8_e8m0,
+                    make_layout((40, x_sf_stride, 2)),
+                    offset=sp * 40 * x_sf_stride * 2,
+                    data_format="nd",
+                )
+                .permute(0, 2, 1)
+                .flatten(0, 1)
+            )
+            mem_copy(sa1.permute(1, 0)[None, :rows], x_sf_view[None, :rows])
             mem_copy(
-                from_tensor(b1.next_write(), dt.uint8, make_layout((112 * 512,)), data_format="nd"),
-                src_1d,
+                sb1.permute(1, 0),
+                from_tensor(
+                    ws_qkv_32.view(dtype=dt.float8_e8m0),
+                    dt.float8_e8m0,
+                    make_layout((112, 80)),
+                    offset=core * 112 * 80,
+                    data_format="nd",
+                ),
                 options=copy_options(l2_cache_ctl=4),
             )
-            w_rd = b1.next_read()
-            for s in d.range(2, unroll=2):
-                step = kc * 2 + s
-                left, right = aa1.next_write(), bb1.next_write()
+            y1 = from_tensor(acc1, dt.float32, make_layout((16, 112)))
+            for kc in d.range(5, unroll=5):
+                src_1d = from_tensor(w_qkv_nz, dt.uint8, make_layout((112 * 512,)), offset=(core * 5 + kc) * 112 * 512)
                 mem_copy(
-                    left,
-                    tile_slice(a1, (16, 256), (0, step)),
-                    options=copy_options(mx_scale=tile_slice(sa1, (16, 8), (0, step))),
+                    from_tensor(b1.next_write(), dt.uint8, make_layout((112 * 512,)), data_format="nd"),
+                    src_1d,
+                    options=copy_options(l2_cache_ctl=4),
                 )
-                mem_copy(
-                    right,
-                    tile_slice(w_rd, (112, 256), (0, s)),
-                    options=copy_options(mx_scale=tile_slice(sb1, (8, 112), (step, 0))),
-                )
-                y1 = matmul(y1, left, right, init=(step == 0), mx_mode=True, unit_flag=dt.int32(3 if step == 9 else 2))
+                w_rd = b1.next_read()
+                for s in d.range(2, unroll=2):
+                    step = kc * 2 + s
+                    left, right = aa1.next_write(), bb1.next_write()
+                    mem_copy(
+                        left,
+                        tile_slice(a1, (16, 256), (0, step)),
+                        options=copy_options(mx_scale=tile_slice(sa1, (16, 8), (0, step))),
+                    )
+                    mem_copy(
+                        right,
+                        tile_slice(w_rd, (112, 256), (0, s)),
+                        options=copy_options(mx_scale=tile_slice(sb1, (8, 112), (step, 0))),
+                    )
+                    y1 = matmul(
+                        y1, left, right, init=(step == 0), mx_mode=True, unit_flag=dt.int32(3 if step == 9 else 2)
+                    )
         mem_copy(
             from_tensor(
                 comb_scr,
@@ -576,10 +650,13 @@ def _project(
 
 
 @cache
-def build_r21_projection_stage(rows: int, projection_stride: int, has_cmp: bool):
+def build_r21_projection_stage(
+    rows: int, projection_stride: int, has_cmp: bool, *, preloaded_qkv: bool = False, preloaded_qkv_chunks: int = 0
+):
     """Return R21 QKV, RoPE and SWA write followed by the MLA tail event."""
     if rows not in (5, 6) or projection_stride not in (rows, 32) or (rows == 5 and has_cmp):
         raise ValueError("Unsupported R21 projection geometry")
+    chunks = preloaded_qkv_chunks if preloaded_qkv_chunks > 0 else (5 if preloaded_qkv else 0)
 
     @jit
     def project(
@@ -627,6 +704,7 @@ def build_r21_projection_stage(rows: int, projection_stride: int, has_cmp: bool)
             gap,
             q_eps,
             kv_eps,
+            preloaded_qkv_chunks=chunks,
         )
         cube_sync_all()
         vec_sync_all()

@@ -67,6 +67,152 @@ def try_tp8_lmhead_projection(
     return result
 
 
+def try_tp8_mix_lmhead_projection(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post: torch.Tensor,
+    comb: torch.Tensor,
+    pre: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    weight: torch.Tensor,
+    *,
+    aux_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    aux_outputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | list[torch.Tensor] | None = None,
+    greedy: bool = False,
+    cache_owner: Any = None,
+) -> tuple[torch.Tensor, torch.Tensor | None, list[torch.Tensor] | None] | None:
+    """Validate MIX LM-head inputs, reuse cached packed LM-head weights, and launch fused MIX kernel."""
+    from . import compile_mix_lmhead, pack_lmhead, run_tp8_mix_lmhead
+
+    identity = weight_identity(weight)
+    cached = getattr(cache_owner, "_dsv41_lmhead", None) if cache_owner is not None else None
+    capturing = torch.npu.is_current_stream_capturing()
+    if cached is not None and cached[0] == identity and not capturing:
+        fast_cache = getattr(cache_owner, "_dsv41_mix_fast", None)
+        if fast_cache is not None:
+            aux_ptrs = (
+                tuple(t.data_ptr() for t in aux_inputs) if aux_inputs is not None else (),
+                tuple(t.data_ptr() for t in aux_outputs) if aux_outputs is not None else (),
+            )
+            fkey = (
+                x.shape[0],
+                x.data_ptr(),
+                residual.data_ptr(),
+                post.data_ptr(),
+                comb.data_ptr(),
+                pre.data_ptr(),
+                norm_weight.data_ptr(),
+                aux_ptrs,
+                greedy,
+            )
+            entry = fast_cache.get(fkey)
+            if entry is not None:
+                fn, call_args, out_t, pairs_t, aux_outs = entry
+                fn(*call_args)
+                return out_t, pairs_t, aux_outs
+
+    rows = x.shape[0] if x.ndim == 2 else 0
+    if (
+        rows not in (5, 6)
+        or (greedy and rows != 6)
+        or x.shape != (rows, 5120)
+        or residual.shape != (rows, 4, 5120)
+        or post.shape != (rows, 4)
+        or comb.shape != (rows, 4, 4)
+        or pre.shape != (rows, 4)
+        or norm_weight.shape != (5120,)
+        or weight.shape != (16160, 5120)
+        or x.device.type != "npu"
+        or any(
+            t.device != x.device or not t.is_contiguous() or _is_internal_npu_format(t)
+            for t in (x, residual, post, comb, pre, norm_weight, weight, *(aux_inputs or ()))
+        )
+        or any(t.dtype != torch.bfloat16 for t in (x, residual, norm_weight, weight, *(aux_inputs or ())))
+        or any(t.dtype != torch.float32 for t in (post, comb, pre))
+    ):
+        return None
+    if aux_inputs is not None and (
+        len(aux_inputs) != 3 or any(t.shape != (rows, 4, 5120) for t in aux_inputs)
+    ):
+        return None
+
+    if cached is None or cached[0] != identity:
+        if capturing:
+            return None
+        specializations: set[Any] = set()
+        cached = (identity, pack_lmhead(weight.detach()), specializations)
+        if cache_owner is not None:
+            cache_owner._dsv41_lmhead = cached
+            cache_owner._dsv41_mix_fast = {}
+    key = ("mix", rows, aux_inputs is not None, greedy)
+    if capturing and key not in cached[2]:
+        return None
+    if not capturing and cache_owner is not None and (aux_inputs is None or aux_outputs is not None):
+        if aux_outputs is not None and (
+            len(aux_outputs) != 3
+            or any(
+                t.device != x.device or t.shape != (rows, 5120) or t.dtype != torch.bfloat16 or not t.is_contiguous()
+                for t in aux_outputs
+            )
+        ):
+            return None
+        norm_gm = x.new_empty((rows, 5120))
+        rms_scr = x.new_empty((rows * 16 * 8,), dtype=torch.float32)
+        out_t = x.new_empty((rows, 16160))
+        pairs_t = x.new_empty((1, 96), dtype=torch.float32) if greedy else None
+        call_args: list[Any] = [
+            x, residual, post, comb, pre, norm_weight.detach(), float(norm_eps), cached[1], norm_gm, rms_scr, out_t
+        ]
+        if pairs_t is not None:
+            call_args.append(pairs_t.view(-1))
+        aux_outs = list(aux_outputs) if aux_outputs is not None else None
+        if aux_inputs is not None and aux_outs is not None:
+            call_args.extend(aux_inputs)
+            call_args.extend(aux_outs)
+        fn = compile_mix_lmhead(rows, has_aux=aux_inputs is not None, greedy=greedy)
+        fn(*call_args)
+        cached[2].add(key)
+        fast_cache = getattr(cache_owner, "_dsv41_mix_fast", None)
+        if fast_cache is None:
+            fast_cache = {}
+            cache_owner._dsv41_mix_fast = fast_cache
+        aux_ptrs = (
+            tuple(t.data_ptr() for t in aux_inputs) if aux_inputs is not None else (),
+            tuple(t.data_ptr() for t in aux_outputs) if aux_outputs is not None else (),
+        )
+        fkey = (
+            rows,
+            x.data_ptr(),
+            residual.data_ptr(),
+            post.data_ptr(),
+            comb.data_ptr(),
+            pre.data_ptr(),
+            norm_weight.data_ptr(),
+            aux_ptrs,
+            greedy,
+        )
+        if len(fast_cache) < 16:
+            fast_cache[fkey] = (fn, tuple(call_args), out_t, pairs_t, aux_outs)
+        return out_t, pairs_t, aux_outs
+
+    result = run_tp8_mix_lmhead(
+        x,
+        residual,
+        post,
+        comb,
+        pre,
+        norm_weight.detach(),
+        float(norm_eps),
+        cached[1],
+        aux_inputs=aux_inputs,
+        aux_outputs=aux_outputs,
+        greedy=greedy,
+    )
+    cached[2].add(key)
+    return result
+
+
 def validate_mx_linear_tensors(
     weight: torch.Tensor, scales: torch.Tensor, ref: torch.Tensor, *, width: int, rows: int
 ) -> tuple[torch.Tensor, torch.Tensor] | None:

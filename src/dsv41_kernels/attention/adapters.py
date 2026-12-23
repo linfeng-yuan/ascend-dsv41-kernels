@@ -737,6 +737,8 @@ def run_draft_swa_inputs_checked(
     a5_smla_metadata: torch.Tensor | None,
     native_smla_buffers: dict[tuple[int, int], torch.Tensor],
     cache_owner: Any = None,
+    markov_prep: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int] | None = None,
+    prepared_out: list[Any] | None = None,
 ) -> tuple[bool, torch.Tensor | None]:
     """Validate 5-row draft SWA metadata tensors and run fused SWA inputs (+ optional plan)."""
     int_dtypes = (torch.int32, torch.int64)
@@ -778,21 +780,54 @@ def run_draft_swa_inputs_checked(
         if plan_key not in native_smla_buffers:
             native_smla_buffers[plan_key] = torch.empty_like(a5_smla_metadata)
         native_plan = native_smla_buffers[plan_key]
-        run_swa_plan5(
-            slots,
-            cu,
-            positions,
-            seq_lens,
-            coords,
-            flat,
-            indices,
-            lengths,
-            rope_tables,
-            rope_outputs,
-            native_plan,
-            table,
-            page_size=page_size,
-        )
+        if markov_prep is not None:
+            if len(markov_prep) == 9:
+                idx_map, sample_pos, prev, temps, seeds, rank, cache_rows, meta_out, noise_out = markov_prep
+            else:
+                idx_map, sample_pos, prev, temps, seeds, rank, cache_rows = markov_prep
+                meta_out = noise_out = None
+            prepared = run_swa_plan5(
+                slots,
+                cu,
+                positions,
+                seq_lens,
+                coords,
+                flat,
+                indices,
+                lengths,
+                rope_tables,
+                rope_outputs,
+                native_plan,
+                table,
+                page_size=page_size,
+                idx_mapping=idx_map,
+                sample_positions=sample_pos,
+                previous=prev,
+                temperature=temps,
+                seeds=seeds,
+                rank=rank,
+                cache_rows=cache_rows,
+                meta_out=meta_out,
+                noise_out=noise_out,
+            )
+            if prepared_out is not None and prepared is not None:
+                prepared_out.append(prepared)
+        else:
+            run_swa_plan5(
+                slots,
+                cu,
+                positions,
+                seq_lens,
+                coords,
+                flat,
+                indices,
+                lengths,
+                rope_tables,
+                rope_outputs,
+                native_plan,
+                table,
+                page_size=page_size,
+            )
         return True, native_plan
     run_draft_swa_inputs5(
         slots,

@@ -374,6 +374,7 @@ def prepare_fused_layer_launch(
     next_eps: tuple[float, float] | None,
     consumer_info: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor, int | None]
     | None = None,
+    fuse_boundary_moe: bool = False,
 ) -> tuple[FusedLayerSpec, MLATensors, MHCInputs, MHCInputs | None, Any] | None:
     """Validate fused-layer tensors/caches and construct kernel spec and operand bundles."""
     ori_width = 256 if rows == 5 else 128
@@ -466,21 +467,23 @@ def prepare_fused_layer_launch(
         residual, pre, post, comb, *(w.detach() for w in cur_mhc_weights), float(cur_eps[0]), float(cur_eps[1])
     )
     w4a_only = next_mhc_weights is None or next_eps is None
+    boundary_n1 = w4a_only and fuse_boundary_moe
     spec = FusedLayerSpec(
         rows,
         FrontEndKind(kind),
-        BackEndKind.W4A_ONLY if w4a_only else BackEndKind.W4A_N1_FULL,
+        BackEndKind.W4A_N1_FULL if (not w4a_only or boundary_n1) else BackEndKind.W4A_ONLY,
         not ratio,
         quant_mode=0 if rows == 5 else 1,
         projection_stride=stride,
         w4b_mhc_mode=-1 if w4a_only else 2,
+        w4b_gsf_stride=rows,
         consumer_pages=pages,
         consumer_pitch=pitch,
         consumer_capacity=capacity,
         consumer_dtype=position_dtype,
     )
     following = (
-        None
+        (current if boundary_n1 else None)
         if w4a_only
         else MHCInputs(
             residual,
@@ -507,7 +510,8 @@ def launch_fused_layer(
     x: torch.Tensor,
     *,
     cpu_group: Any = None,
-) -> tuple[MHCOutputs, MHCOutputs | None]:
+    return_expert_output: bool = False,
+) -> tuple[MHCOutputs, MHCOutputs | None] | tuple[MHCOutputs, MHCOutputs | None, torch.Tensor | None]:
     """Allocate fused-layer scratch, warm-compile on first non-capturing call, and launch."""
     y = make_mhc_outputs(x, next_layer=False)
     mhc = FusedMHCBundle(current_mhc, y, x.new_empty((37120,), dtype=torch.float32))
@@ -515,6 +519,10 @@ def launch_fused_layer(
     next_out = None
     if spec.back_end is not BackEndKind.W4A_ONLY:
         assert next_mhc is not None
+        rows = spec.num_tokens
+        experts = 128 if rows == 5 else 384
+        routes = 15 if rows == 5 else 36
+        slices = spec.fp4_moe.slices
         next_out = make_mhc_outputs(x, next_layer=True)
         resolved_next_mhc = MHCInputs(
             y.residual,
@@ -536,29 +544,29 @@ def launch_fused_layer(
             moe_weights.shared_up,
             moe_weights.shared_up_scale,
             moe_weights.multiplier,
-            x.new_empty((6, 3072), dtype=torch.float32),
-            x.new_empty((36,), dtype=torch.int64),
-            x.new_empty((36,), dtype=torch.float32),
+            x.new_empty((rows, 8 * experts), dtype=torch.float32),
+            x.new_empty((routes,), dtype=torch.int64),
+            x.new_empty((routes,), dtype=torch.float32),
             x.new_empty((128,), dtype=torch.int32),
-            x.new_empty((24, 2560), dtype=torch.uint8),
-            x.new_empty((24, 160), dtype=torch.uint8),
-            x.new_empty((24, 576), dtype=torch.float32),
+            x.new_empty((rows * slices, 2560), dtype=torch.uint8),
+            x.new_empty((rows * slices, 160), dtype=torch.uint8),
+            x.new_empty((4 * rows, 576), dtype=torch.float32),
         )
         body = MoEBodyTensors(
             moe_weights.w13,
             moe_weights.s13,
-            x.new_empty((864, 576)),
-            x.new_empty((576, 160), dtype=torch.uint8),
-            x.new_empty((576, 32), dtype=torch.uint8),
+            x.new_empty((routes * rows * slices, 576)),
+            x.new_empty((routes * 16, 160), dtype=torch.uint8),
+            x.new_empty((routes * 16, 32), dtype=torch.uint8),
             moe_weights.w2,
             moe_weights.s2,
-            x.new_empty((24, 5120)),
-            x.new_empty((6, 320), dtype=torch.uint8),
-            x.new_empty((6, 10), dtype=torch.uint8),
+            x.new_empty((4 * rows, 5120)),
+            x.new_empty((rows, 320), dtype=torch.uint8),
+            x.new_empty((rows, 10), dtype=torch.uint8),
             moe_weights.shared_down,
             moe_weights.shared_down_scale,
-            x.new_empty((6, 5120)),
-            x.new_empty((6, 5120)),
+            x.new_empty((rows, 5120)),
+            x.new_empty((rows, 5120)),
         )
         moe = FusedMoEBundle(head, body, resolved_next_mhc, next_out)
     from . import compile_fused_decode_layer, fused_decode_layer
@@ -572,5 +580,270 @@ def launch_fused_layer(
         compile_fused_decode_layer(spec)
         torch.distributed.barrier(group=cpu_group)
         _WARMED_FUSED_SPECS.add(spec)
-    fused_decode_layer(spec, window, FusedAttentionBundle(w4a, mla), mhc, moe, front)
-    return y, next_out
+    res = fused_decode_layer(spec, window, FusedAttentionBundle(w4a, mla), mhc, moe, front)
+    if return_expert_output:
+        return y, res.next_mhc, res.expert_output
+    return y, res.next_mhc
+
+
+def build_fused_group_descriptor(
+    layer_entries: list[tuple[W4AInputs, MLATensors, MHCInputs, MHCInputs, Any, R21FrontBundle]],
+    device: torch.device,
+) -> torch.Tensor:
+    """Pack static per-layer weight & KV-cache pointers into an immutable [N, 31] int64 GM table."""
+    from .group_compose import (
+        DESC_BS,
+        DESC_BS2,
+        DESC_COLS,
+        DESC_FN,
+        DESC_FN2,
+        DESC_GAMMA,
+        DESC_GAMMA2,
+        DESC_KV_GAMMA,
+        DESC_N1_A,
+        DESC_N1_GW,
+        DESC_N1_SA,
+        DESC_N1_TEXT,
+        DESC_N1_VISUAL,
+        DESC_ORI,
+        DESC_ORI_STRIDE,
+        DESC_ORI_TABLE,
+        DESC_P_SLOTS,
+        DESC_Q_GAMMA,
+        DESC_S2,
+        DESC_S13,
+        DESC_SA,
+        DESC_SB,
+        DESC_SC,
+        DESC_SC2,
+        DESC_SINKS,
+        DESC_SZ,
+        DESC_W2,
+        DESC_W13,
+        DESC_WA,
+        DESC_WB,
+        DESC_WQB,
+        DESC_WQB_SF,
+        DESC_WQKV,
+        DESC_WQKV_SF,
+        DESC_Z,
+    )
+
+    rows = []
+    for w4a, mla, cur_mhc, nxt_mhc, moe, front in layer_entries:
+        row = [0] * DESC_COLS
+        row[DESC_WQKV] = front.qkv_weight.data_ptr()
+        row[DESC_WQKV_SF] = front.qkv_scale.data_ptr()
+        row[DESC_Q_GAMMA] = front.q_gamma.data_ptr()
+        row[DESC_KV_GAMMA] = front.kv_gamma.data_ptr()
+        row[DESC_WQB] = front.qb_weight.data_ptr()
+        row[DESC_WQB_SF] = front.qb_scale.data_ptr()
+        row[DESC_ORI] = mla.ori_kv.data_ptr()
+        row[DESC_ORI_STRIDE] = int(mla.ori_kv.stride(0))
+        row[DESC_ORI_TABLE] = mla.ori_table.data_ptr()
+        row[DESC_P_SLOTS] = front.slots.data_ptr()
+        row[DESC_SINKS] = mla.sinks.data_ptr()
+        row[DESC_WA] = w4a.woa.data_ptr()
+        row[DESC_SA] = w4a.woa_scale.data_ptr()
+        row[DESC_WB] = w4a.wob.data_ptr()
+        row[DESC_SB] = w4a.wob_scale.data_ptr()
+        row[DESC_FN] = cur_mhc.projection.data_ptr()
+        row[DESC_SC] = cur_mhc.scale.data_ptr()
+        row[DESC_BS] = cur_mhc.base.data_ptr()
+        row[DESC_GAMMA] = cur_mhc.gamma.data_ptr()
+        row[DESC_N1_GW] = moe.gate.data_ptr()
+        row[DESC_N1_TEXT] = moe.text_bias.data_ptr()
+        row[DESC_N1_VISUAL] = moe.visual_bias.data_ptr()
+        row[DESC_N1_A] = moe.shared_up.data_ptr()
+        row[DESC_N1_SA] = moe.shared_up_scale.data_ptr()
+        row[DESC_W13] = moe.w13.data_ptr()
+        row[DESC_S13] = moe.s13.data_ptr()
+        row[DESC_W2] = moe.w2.data_ptr()
+        row[DESC_S2] = moe.s2.data_ptr()
+        row[DESC_Z] = moe.shared_down.data_ptr()
+        row[DESC_SZ] = moe.shared_down_scale.data_ptr()
+        nxt = nxt_mhc if nxt_mhc is not None else cur_mhc
+        row[DESC_FN2] = nxt.projection.data_ptr()
+        row[DESC_SC2] = nxt.scale.data_ptr()
+        row[DESC_BS2] = nxt.base.data_ptr()
+        row[DESC_GAMMA2] = nxt.gamma.data_ptr()
+        rows.append(row)
+    return torch.tensor(rows, dtype=torch.int64, device=device)
+
+
+def launch_fused_decode_group(
+    group_spec: Any,
+    desc_gm: torch.Tensor,
+    n_layers: int,
+    window: Any,
+    head_w4a: W4AInputs,
+    head_mla: MLATensors,
+    head_mhc: MHCInputs,
+    head_next_eps: tuple[float, float],
+    head_moe_weights: Any,
+    head_front: R21FrontBundle,
+    x: torch.Tensor,
+    *,
+    cpu_group: Any = None,
+) -> tuple[MHCOutputs, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Launch Track F multi-layer persistent decode superkernel for N >= 2 consecutive layers.
+
+    Returns ``(next_out, last_y_pre, res_ping, res_pong)`` where ``res_ping`` and
+    ``res_pong`` hold the intermediate residuals entering layer 1 and layer 2 (used
+    directly by ``aux_hidden_states`` for the 3-layer ``L36..L38`` group).
+    """
+    from ..comm import wait_for_ubmem_producer
+    from .group_compose import compile_fused_decode_group
+
+    if (
+        group_spec not in _WARMED_FUSED_SPECS
+        and cpu_group is not None
+        and torch.distributed.is_initialized()
+        and not torch.npu.is_current_stream_capturing()
+    ):
+        compile_fused_decode_group(group_spec)
+        torch.distributed.barrier(group=cpu_group)
+        _WARMED_FUSED_SPECS.add(group_spec)
+
+    rows = group_spec.layer_spec.num_tokens
+    has_cmp = not group_spec.layer_spec.swa_only
+    experts = 128 if rows == 5 else 384
+    routes = 15 if rows == 5 else 36
+    slices = group_spec.layer_spec.fp4_moe.slices
+    device = x.device
+    mhc_scr = x.new_empty((37120,), dtype=torch.float32)
+    nres = x.new_empty((rows, 4, 5120))
+    npre = x.new_empty((rows, 4), dtype=torch.float32)
+    npost = x.new_empty((rows, 4), dtype=torch.float32)
+    ncomb = x.new_empty((rows, 4, 4), dtype=torch.float32)
+    ybf = x.new_empty((rows, 5120))
+    yfp8 = x.new_empty((rows, 5120), dtype=torch.float8_e4m3fn)
+    ysf = x.new_empty((rows, 160), dtype=torch.uint8)
+    n1_logits = x.new_empty((rows, 8 * experts), dtype=torch.float32)
+    n1_ids = x.new_empty((routes,), dtype=torch.int64)
+    n1_prob = x.new_empty((routes,), dtype=torch.float32)
+    n1_meta = x.new_empty((128,), dtype=torch.int32)
+    n1_xfp4 = x.new_empty((rows * slices, 2560), dtype=torch.uint8)
+    n1_sxfp4 = x.new_empty((rows * slices, 160), dtype=torch.uint8)
+    n1_gu_s = x.new_empty((4 * rows, 576), dtype=torch.float32)
+    gu4 = x.new_empty((routes * rows * slices, 576))
+    q4 = x.new_empty((routes * 16, 160), dtype=torch.uint8)
+    sf4 = x.new_empty((routes * 16, 32), dtype=torch.uint8)
+    part24 = x.new_empty((4 * rows, 5120))
+    q_s = x.new_empty((rows, 320), dtype=torch.uint8)
+    sf_s = x.new_empty((rows, 10), dtype=torch.uint8)
+    shared = x.new_empty((rows, 5120))
+    moe_out = x.new_empty((rows, 5120))
+    next_y = x.new_empty((rows, 5120))
+    res_ping = x.new_empty((rows, 4, 5120))
+    res_pong = x.new_empty((rows, 4, 5120))
+    out_res = x.new_empty((rows, 4, 5120))
+
+    if group_spec.head_mla_only:
+        px = x.new_empty((rows, 5120), dtype=torch.float8_e4m3fn)
+        px_sf = x.new_empty((80 * rows * 2,), dtype=torch.uint8)
+        assert head_mla.query is not None
+        head_query = head_mla.query
+    else:
+        px = head_front.activation
+        px_sf = head_front.activation_scale
+        head_query = head_front.query.view(rows, 8, 512)
+
+    if has_cmp:
+        assert head_mla.cmp_kv is not None
+        assert head_mla.cmp_indices is not None
+        assert head_mla.cmp_table is not None
+        assert head_mla.cmp_lengths is not None
+
+    wait_for_ubmem_producer()
+    call_args: list[Any] = [
+        head_w4a.attention,
+        head_w4a.cosine,
+        head_w4a.sine,
+        head_w4a.rope_quant,
+        head_w4a.rope_scale,
+        head_w4a.scale_staging,
+        head_w4a.woa_quant,
+        head_w4a.woa_quant_scale,
+        window.window,
+        window.rank,
+        head_mhc.pre,
+        head_mhc.post,
+        head_mhc.comb,
+        mhc_scr,
+        nres,
+        npre,
+        npost,
+        ncomb,
+        ybf,
+        yfp8,
+        ysf,
+        float(head_mhc.norm_eps),
+        float(head_mhc.hc_eps),
+        head_moe_weights.image_mask,
+        float(head_moe_weights.multiplier),
+        n1_logits,
+        n1_ids,
+        n1_prob,
+        n1_meta,
+        n1_xfp4,
+        n1_sxfp4,
+        n1_gu_s,
+        gu4,
+        q4,
+        sf4,
+        part24,
+        q_s,
+        sf_s,
+        shared,
+        moe_out,
+        next_y,
+        px,
+        px_sf,
+        float(head_next_eps[0]),
+        float(head_next_eps[1]),
+        head_query,
+        head_mla.ori_kv,
+        head_mla.ori_indices,
+        head_mla.ori_table,
+        head_mla.ori_lengths,
+        head_mla.cu,
+        head_mla.metadata,
+        head_mla.workspace,
+    ]
+    if has_cmp:
+        call_args.extend((head_mla.cmp_kv, head_mla.cmp_indices, head_mla.cmp_table, head_mla.cmp_lengths))
+    call_args.extend(
+        (
+            float(head_mla.scale),
+            int(head_mla.batch_consistency),
+            head_mla.address_workspace,
+            head_front.cosine,
+            head_front.sine,
+            head_front.slots,
+            head_front.cache,
+            head_front.combined,
+            head_front.scale_staging,
+            head_front.quantized_q,
+            head_front.q_scale,
+            head_front.normalized_q,
+            head_front.query,
+            int(head_front.gap_units),
+            float(head_front.q_eps),
+            float(head_front.kv_eps),
+            desc_gm,
+            int(n_layers),
+            head_mhc.residual.data_ptr(),
+            res_ping.data_ptr(),
+            res_pong.data_ptr(),
+            out_res.data_ptr(),
+            head_query.data_ptr(),
+            head_front.query.data_ptr(),
+        )
+    )
+    compile_fused_decode_group(group_spec)(*call_args)
+    if group_spec.tail_boundary_moe:
+        tail_y = MHCOutputs(nres, npre, npost, ncomb, ybf, yfp8, ysf)
+        return tail_y, moe_out, res_ping, res_pong, out_res
+    next_out = MHCOutputs(out_res, head_mhc.pre, head_mhc.post, head_mhc.comb, next_y, px, px_sf)
+    return next_out, npre, res_ping, res_pong

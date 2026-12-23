@@ -6,9 +6,11 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .adapters import bind_w4a_inputs as bind_w4a_inputs
+    from .adapters import build_fused_group_descriptor as build_fused_group_descriptor
     from .adapters import engram_gate_hc as engram_gate_hc
     from .adapters import initial_hc_pre_norm as initial_hc_pre_norm
     from .adapters import is_valid_engram_post as is_valid_engram_post
+    from .adapters import launch_fused_decode_group as launch_fused_decode_group
     from .adapters import launch_fused_layer as launch_fused_layer
     from .adapters import make_mhc_outputs as make_mhc_outputs
     from .adapters import prepare_fused_layer_launch as prepare_fused_layer_launch
@@ -17,6 +19,8 @@ if TYPE_CHECKING:
     from .adapters import validate_mhc_tensors as validate_mhc_tensors
     from .compose import compile_fused_decode_layer as compile_fused_decode_layer
     from .compose import fused_decode_layer as fused_decode_layer
+    from .group_compose import FusedGroupSpec as FusedGroupSpec
+    from .group_compose import compile_fused_decode_group as compile_fused_decode_group
     from .hc_pre_norm import run_gate_hc_tail_collapse as run_gate_hc_tail_collapse
     from .hc_pre_norm import run_hc_boot as run_hc_boot
     from .hc_pre_norm import run_initial_hc_pre_norm as run_initial_hc_pre_norm
@@ -55,6 +59,8 @@ _EXPORTS = {
     "FusedLayerResult": "spec",
     "compile_fused_decode_layer": "compose",
     "fused_decode_layer": "compose",
+    "FusedGroupSpec": "group_compose",
+    "compile_fused_decode_group": "group_compose",
     "run_initial_hc_pre_norm": "hc_pre_norm",
     "run_hc_boot": "hc_pre_norm",
     "run_gate_hc_tail_collapse": "hc_pre_norm",
@@ -69,6 +75,8 @@ _EXPORTS = {
     "validate_mhc_tensors": "adapters",
     "prepare_fused_layer_launch": "adapters",
     "launch_fused_layer": "adapters",
+    "build_fused_group_descriptor": "adapters",
+    "launch_fused_decode_group": "adapters",
 }
 __all__ = list(_EXPORTS)
 
