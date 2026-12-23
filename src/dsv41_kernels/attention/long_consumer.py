@@ -6,6 +6,12 @@ from .._internal.programs import device_program
 
 @device_program
 def compile_indexed(stride):
+    if stride in (6, 32):
+        from .._internal import ascendc
+
+        aot = ascendc.program(f"qkv_prelude_idx_s{stride}")
+        if aot is not None:
+            return aot
     from .qkv_prelude import compile_qkv_prelude
 
     return compile_qkv_prelude(6, stride, False, indexed=True)

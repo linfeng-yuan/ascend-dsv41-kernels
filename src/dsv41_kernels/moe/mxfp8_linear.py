@@ -15,6 +15,11 @@ def compile_mxfp8_linear(width):
 @device_program
 def _compile_mxfp8_linear(width: int, grid: CoreGrid):
     """Keep the 60 logical quantization stripes independent of the resident grid."""
+    from .._internal import ascendc
+
+    aot = ascendc.program(f"mxfp8_lin_{width}", grid)
+    if aot is not None:
+        return aot
     step = 640
     import cannbotdsl as d
     from cannbotdsl import (

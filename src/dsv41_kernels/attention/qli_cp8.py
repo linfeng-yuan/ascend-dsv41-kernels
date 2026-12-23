@@ -352,6 +352,21 @@ def compile_qli_cp8(
     if ubmem_payload_bytes(rows, candidate_source) > SLOT_BYTES:
         raise ValueError("Per-rank UB-Mem payload exceeds shared SLOT_BYTES")
 
+    if (
+        rows == 6
+        and pdtype == torch.int64
+        and ratio in (1, 2)
+        and candidate_source == (ratio == 1)
+        and cp8_enabled
+        and cp8_threshold is None
+        and score_ring_depth == 4
+        and poll_pause_cycles == _POLL_PAUSE_CYCLES
+    ):
+        from .._internal import ascendc
+
+        aot = ascendc.program(f"qli_cp8_c{ratio}", grid)
+        if aot is not None:
+            return aot
     import cannbotdsl as d
     from cannbotdsl import (
         PIPE,
@@ -631,14 +646,14 @@ def compile_qli_cp8(
                         page_sf = ksl.next_write()
                         for half in d.range_constexpr(2):
                             at = min(nt * 2 + half, (size - 1) // 64)
-                            addr = dt.int64(table[0, at]) * pitch
+                            addr = dt.int64(table[0, at]) * dt.int64(k.stride[0])
                             kt = from_tensor(k, dt.fp4x2_e2m1, make_layout((64, 128)), offset=addr)
                             st = from_tensor(ks, dt.float8_e8m0, make_layout((64, 4)), offset=addr)
                             mem_copy(tile_slice(page_data, (64, 128), (half, 0)), kt)
                             mem_copy(tile_slice(page_sf, (4, 64), (0, half)), st.permute(1, 0))
                     else:
                         page = table[0, nt]
-                        addr = dt.int64(page) * pitch
+                        addr = dt.int64(page) * dt.int64(k.stride[0])
                         kt = from_tensor(k, dt.fp4x2_e2m1, make_layout((128, 128)), offset=addr)
                         st = from_tensor(ks, dt.float8_e8m0, make_layout((128, 4)), offset=addr)
                         mem_copy(kl.next_write(), kt)
@@ -1227,13 +1242,16 @@ def compile_qli_cp8(
         )
 
     S = d.TensorSpec
+    qli_pages = d.Dim("QLI_PAGES", min=1)
+    qli_pitch = d.Dim("QLI_PITCH", min=1)
+    qli_cap = d.Dim("QLI_CAP", min=1)
     specs = (
         S((rows * 32, 64), dt.uint8),
         S((rows * 32, 4), dt.uint8),
         S((rows, 32), dt.float32),
-        S((pages, 8192 // ratio), dt.uint8, stride=(pitch, 1)),
-        S((pages, 512 // ratio), dt.uint8, stride=(pitch, 1)),
-        S((1, cap), dt.int32),
+        S((qli_pages, 8192 // ratio), dt.uint8, stride=(qli_pitch, 1)),
+        S((qli_pages, 512 // ratio), dt.uint8, stride=(qli_pitch, 1)),
+        S((1, qli_cap), dt.int32),
         S((rows,), dt.int64 if pdtype == torch.int64 else dt.int32),
         S((2,), dt.int32),
         S((1,), dt.int32),

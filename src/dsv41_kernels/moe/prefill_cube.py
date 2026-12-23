@@ -14,6 +14,12 @@ CHUNK_TOKENS = 2052  # A padded 2K chunk fits in one pass with < 1 GiB of FP32 p
 @device_program
 def compile_grouped_fp4(cores: int, down: bool):
     """Reuse a whole expert NZ tile in L1 across all M tiles assigned to this core."""
+    from .._internal import ascendc
+    from .._internal.core_grid import CoreGrid
+
+    aot = ascendc.program("prefill_cube_down" if down else "prefill_cube_up", CoreGrid(cores, 2 * cores))
+    if aot is not None:
+        return aot
     import cannbotdsl as d
     from cannbotdsl import (
         Buffer,

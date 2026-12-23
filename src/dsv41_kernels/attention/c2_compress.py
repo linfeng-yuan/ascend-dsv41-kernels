@@ -136,7 +136,7 @@ def compile_c2_compress(rows, pages, prefix_stride=None, *, body_only=False):
             base = dt.int64(scalar.load_bypass(meta.ptr(3)))
             page = dt.int64(scalar.load_bypass(meta.ptr(4)))
             pos = start + row - base
-            live = (page > 0) and (page < pages) and (row >= base) and (row < base + used)
+            live = (page > 0) and (page < (ring.shape[0] // 32)) and (row >= base) and (row < base + used)
             now = Buffer(MemLoc.UB, dt.float32, make_layout((1024,)))
             previous = Buffer(MemLoc.UB, dt.float32, make_layout((1024,)))
             g = Buffer(MemLoc.UB, dt.bfloat16, make_layout((512,)))
@@ -252,7 +252,7 @@ def compile_c2_compress(rows, pages, prefix_stride=None, *, body_only=False):
         d.TensorSpec((rows, 1024), dt.float32),
         d.TensorSpec((512,), dt.bfloat16),
         d.TensorSpec((5,), dt.int32),
-        d.TensorSpec((pages * 32, 1024), dt.float32),
+        d.TensorSpec((d.Dim("RING_ROWS", min=32), 1024), dt.float32),
         d.TensorSpec((rows, 512), dt.bfloat16),
         dt.float32,
     )

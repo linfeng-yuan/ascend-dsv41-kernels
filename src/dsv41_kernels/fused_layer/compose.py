@@ -89,6 +89,40 @@ def compile_fused_decode_layer(spec: FusedLayerSpec):
     The CANNBotDSL ABI removes optional parameters whose TensorSpec is None.
     Remaining arguments retain their order across host and device signatures.
     """
+    import torch
+
+    from .._internal import ascendc
+    from ..moe.config import FP4MoEConfig
+
+    _key = (
+        spec.num_tokens,
+        spec.front_end,
+        spec.back_end,
+        spec.swa_only,
+        spec.quant_mode,
+        spec.projection_stride,
+        spec.w4b_mhc_mode,
+        spec.w4b_gsf_stride,
+        spec.w4a_plinear,
+        spec.w4a_front_prefetch,
+        spec.n1_sh_early,
+        spec.w4b_zb_ll,
+        spec.fp4_moe,
+        spec.poll_pause_cycles,
+    )
+    _LAYER_TAGS = {
+        (6, FrontEndKind.R21_MLA, BackEndKind.W4A_N1_FULL, True, 1, 6, -1, 6, True, True, False, False, FP4MoEConfig(), 8): "layer_l0_swa_bnd",
+        (6, FrontEndKind.R21_MLA, BackEndKind.W4A_N1_FULL, True, 1, 32, 2, 6, True, True, False, False, FP4MoEConfig(), 8): "layer_l1_swa_s32",
+        (6, FrontEndKind.R21_MLA, BackEndKind.W4A_N1_FULL, True, 1, 6, 2, 6, True, True, False, False, FP4MoEConfig(), 8): "layer_l1_swa_s6",
+        (6, FrontEndKind.MLA_ONLY, BackEndKind.W4A_N1_FULL, False, 1, 6, 2, 6, True, True, False, False, FP4MoEConfig(), 8): "layer_mla_only_cont",
+        (6, FrontEndKind.MLA_ONLY, BackEndKind.W4A_N1_FULL, False, 1, 6, -1, 6, True, True, False, False, FP4MoEConfig(), 8): "layer_mla_only_bnd",
+        (6, FrontEndKind.SOURCE_CONSUMER_SHORT, BackEndKind.W4A_N1_FULL, False, 1, 6, 2, 6, True, True, False, False, FP4MoEConfig(), 8): "layer_c1_short",
+    }
+    tag = _LAYER_TAGS.get(_key)
+    if tag is not None and (spec.front_end is not FrontEndKind.SOURCE_CONSUMER_SHORT or spec.consumer_dtype == torch.int64):
+        aot = ascendc.program(tag)
+        if aot is not None:
+            return aot
     import cannbotdsl as dsl
     from cannbotdsl import (
         PIPE,

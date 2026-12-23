@@ -272,7 +272,8 @@ class UbMemWindowContext:
             raise
 
     def _own(self, program):
-        self._programs.callback(program.close)
+        if hasattr(program, "close"):
+            self._programs.callback(program.close)
         return program
 
     def _register(self, group, domain, runtime):

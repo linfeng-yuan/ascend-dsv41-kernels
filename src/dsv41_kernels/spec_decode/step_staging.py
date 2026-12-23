@@ -293,8 +293,8 @@ class DraftStage:
 
     def fused_arguments(self, ref: torch.Tensor) -> tuple[tuple[int, ...], tuple[int, ...]]:
         """Validate the 4-request, 2048-token fused ABI and return spec and pointers."""
-        if (self.max_reqs, self.max_tokens, self.max_len, self.pad_slot_id) != (4, 2048, 32768, -1):
-            raise ValueError("Fused verification requires the fixed 4x32768 request layout")
+        if (self.max_reqs, self.max_tokens, self.pad_slot_id) != (4, 2048, -1) or self.max_len <= 0:
+            raise ValueError("Fused verification requires the fixed 4x2048 request layout")
         pointers = tuple(t.data_ptr() for t in self._operands(ref))
         if any(pointers[i] % 32 for i in (8, 9, 10, 15, 16, 24)):
             raise ValueError("Fused staging requires 32-byte DMA alignment")

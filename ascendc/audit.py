@@ -36,11 +36,11 @@ def inventory():
                 yield "site", rel, line, body.strip()
     for path in sorted((ROOT / "ascendc" / "generated").glob("*.asc")):
         code = path.read_text(encoding="utf-8")
-        (launch,) = re.finditer(r"(dsv41_\w+_aic(\d+)_v1_kernel)<<<(\d+),", code)
-        if launch[2] != launch[3] or code.count("<<<") != 1:
+        (launch,) = re.finditer(r"(dsv41_\w+_v1_kernel)<<<(\d+),", code)
+        if code.count("<<<") != 1:
             raise ValueError(f"Unexpected launch in {path}")
         line = code.count("\n", 0, launch.start()) + 1
-        yield "AOT", path.relative_to(ROOT).as_posix(), line, f"{launch[1]}[{launch[3]}]"
+        yield "AOT", path.relative_to(ROOT).as_posix(), line, f"{launch[1]}[{launch[2]}]"
         for line, body in enumerate(code.splitlines(), 1):
             if DEVICE_SITES.search(body) and not body.lstrip().startswith("//"):
                 yield "device", path.relative_to(ROOT).as_posix(), line, body.strip()

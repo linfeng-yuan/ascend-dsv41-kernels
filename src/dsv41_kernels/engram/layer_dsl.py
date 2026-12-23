@@ -12,6 +12,11 @@ from ..comm import UbMemWindowContext
 @device_program
 def _compile_engram_post_mx():
     """Form native HcPost and WKV MX inputs on disjoint AIVs."""
+    from .._internal import ascendc
+
+    aot = ascendc.program("engram_post_mx")
+    if aot is not None:
+        return aot
     import cannbotdsl as d
     from cannbotdsl import (
         PIPE,
@@ -170,6 +175,11 @@ def _compile_engram_post_mx():
 @device_program
 def _compile_engram_wkv():
     # One AIC owns 128 columns and keeps the accumulator for the full K.
+    from .._internal import ascendc
+
+    aot = ascendc.program("engram_wkv")
+    if aot is not None:
+        return aot
     block, size, depth, hint = 128, 512, 5, 4
     import cannbotdsl as d
     from cannbotdsl import Buffer, MemLoc, Tensor, copy_options, get_block_idx, host, kernel, mem_copy
@@ -246,6 +256,11 @@ def _compile_engram_wkv():
 @device_program
 def _compile_m10_quant():
     """Quantize all six local Engram rows using the native scale_alg=0 rounding points."""
+    from .._internal import ascendc
+
+    aot = ascendc.program("engram_m10_quant")
+    if aot is not None:
+        return aot
     import cannbotdsl as d
     from cannbotdsl import (
         PIPE,
@@ -342,6 +357,11 @@ def _compile_m10_quant():
 @device_program
 def _compile_m10_wkv_nd():
     # One AIC owns 128 columns and keeps the accumulator for the full K.
+    from .._internal import ascendc
+
+    aot = ascendc.program("engram_m10_wkv_nd")
+    if aot is not None:
+        return aot
     block, size, depth, hint = 128, 768, 4, 4
     import cannbotdsl as d
     from cannbotdsl import Buffer, MemLoc, Tensor, copy_options, get_block_idx, host, kernel, mem_copy

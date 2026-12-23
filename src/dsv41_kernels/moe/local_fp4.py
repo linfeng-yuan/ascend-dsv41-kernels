@@ -28,6 +28,23 @@ from .fp4_moe import (
 @device_program
 def compile_local_fp4(config: FP4MoEConfig, *, draft: bool, batched: bool, grid: CoreGrid = TRACK_F_GRID):
     """Submit padded six-row groups as one DSL host call. The stream orders full kernel launches."""
+    if config == FP4MoEConfig(pramp_mode=0):
+        from .._internal import ascendc
+
+        aot = ascendc.program(f"local_fp4_{'draft' if draft else 'target'}", grid)
+        if aot is not None:
+            if not batched:
+                return lambda *args: aot(*args, 0)
+
+            def _run_batched(*args):
+                for group in range(args[0].shape[0]):
+                    aot(*args, group)
+
+            return _run_batched
+    return _compile_local_fp4_dsl(config, draft=draft, batched=batched, grid=grid)
+
+
+def _compile_local_fp4_dsl(config: FP4MoEConfig, *, draft: bool, batched: bool, grid: CoreGrid = TRACK_F_GRID, single_launch: bool = False):
     import cannbotdsl as d
     from cannbotdsl import (
         PIPE,
@@ -55,7 +72,7 @@ def compile_local_fp4(config: FP4MoEConfig, *, draft: bool, batched: bool, grid:
     tokens, routes, experts = (
         (DSPARK_TOKENS, DSPARK_ROUTES, DSPARK_EXPERTS) if draft else (TARGET_TOKENS, TARGET_ROUTES, TARGET_EXPERTS)
     )
-    groups = d.Dim("groups", min=2, max=342) if batched else 1
+    groups = d.Dim("groups", min=1, max=342) if (batched or single_launch) else 1
     fp4_body = build_fp4_moe_body(config, draft=draft, routed_only=True, grid=grid)
     ts = d.TensorSpec
     base_specs = [
@@ -228,6 +245,33 @@ def compile_local_fp4(config: FP4MoEConfig, *, draft: bool, batched: bool, grid:
                 multiplier,
                 group,
             )
+
+    if single_launch:
+        @host
+        def run_one(
+            ids: d.Tensor,
+            x_fp4: d.Tensor,
+            sx_fp4: d.Tensor,
+            w13: d.Tensor,
+            s13: d.Tensor,
+            gu4: d.Tensor,
+            q4: d.Tensor,
+            sf4: d.Tensor,
+            w2: d.Tensor,
+            s2: d.Tensor,
+            part24: d.Tensor,
+            prob: d.Tensor,
+            meta_gm: d.Tensor,
+            out: d.Tensor,
+            x_bf: d.Tensor,
+            multiplier: dt.float32,
+            group: dt.int64,
+        ):
+            local_group[resident_aic](
+                ids, x_fp4, sx_fp4, w13, s13, gu4, q4, sf4, w2, s2, part24, prob, meta_gm, out, x_bf, multiplier, group
+            )
+
+        return d.compile(run_one, *base_specs, dt.float32, dt.int64)
 
     return d.compile(run_groups, *base_specs, dt.float32)
 

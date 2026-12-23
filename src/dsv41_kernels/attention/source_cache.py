@@ -587,7 +587,7 @@ def _cache_body(rows, folded, compressor, ratio, ring_pages, index64, flat64, ub
         spec((6, width), dt.float32 if ratio == 2 else dt.bfloat16),
         spec((512,), dt.bfloat16),
     )
-    state = (spec((5,), dt.int32), spec((ring_pages * 32, 1024), dt.float32)) if ratio == 2 else (None, None)
+    state = (spec((5,), dt.int32), spec((d.Dim("RING_ROWS", min=32), 1024), dt.float32)) if ratio == 2 else (None, None)
     specs = (
         spec((6, 512), dt.bfloat16),
         spec((128, 512), dt.bfloat16),
@@ -617,6 +617,21 @@ def _cache_body(rows, folded, compressor, ratio, ring_pages, index64, flat64, ub
 def compile_source_cache(
     stride, rows, folded, ratio, ring_pages, index64, flat64, reindex_layout=None, ub_publish=False
 ):
+    if stride in (6, 32) and not index64 and not flat64 and not ub_publish:
+        from .._internal import ascendc
+
+        tag = None
+        if ratio == 2 and rows == 64 and not folded:
+            if reindex_layout is None:
+                tag = f"src_cache_c2_plain_s{stride}"
+            elif reindex_layout[3] == torch.int64:
+                tag = f"src_cache_c2_reidx_s{stride}"
+        elif ratio == 1 and rows == 128 and folded and reindex_layout is None:
+            tag = f"src_cache_c1_folded_s{stride}"
+        if tag is not None:
+            aot = ascendc.program(tag)
+            if aot is not None:
+                return aot
     import cannbotdsl as d
     from cannbotdsl import PIPE, Tensor, host, kernel
     from cannbotdsl import dtypes as dt
@@ -942,6 +957,12 @@ def compile_l20_source(stride: int, rows: int, folded: bool, index64: bool, flat
     The caller provides the seven QLI tensors after the regular SOURCE
     arguments. Select only for six live rows with at most 512 visible tokens.
     """
+    if stride in (6, 32) and rows == 128 and folded and not index64 and not flat64 and ub_publish:
+        from .._internal import ascendc
+
+        aot = ascendc.program(f"src_l20_short_s{stride}")
+        if aot is not None:
+            return aot
     import cannbotdsl as d
     from cannbotdsl import PIPE, Buffer, MemLoc, Tensor, host, kernel, mem_copy
     from cannbotdsl import dtypes as dt

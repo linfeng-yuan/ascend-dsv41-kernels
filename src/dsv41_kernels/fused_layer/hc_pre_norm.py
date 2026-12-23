@@ -53,6 +53,17 @@ def compile_initial_hc_pre_norm(
     if num_tokens not in SUPPORTED_TOKENS:
         raise ValueError(f"Unsupported num_tokens={num_tokens}; expected one of {SUPPORTED_TOKENS}")
     t_dim = int(num_tokens)
+    if image_base == 0 and image_count == 0:
+        from .._internal import ascendc
+
+        if initial == 0 and not emit_qkv:
+            aot = ascendc.program(f"hc_pre_t{t_dim}")
+            if aot is not None:
+                return aot
+        elif emit_qkv and ((t_dim == 6 and initial in (1, 3)) or (t_dim == 5 and initial == 2)):
+            aot = ascendc.program(f"hc_boot_t{t_dim}_m{initial}_{'i64' if wide else 'i32'}")
+            if aot is not None:
+                return aot
 
     import cannbotdsl as d
     from cannbotdsl import (
@@ -1024,6 +1035,11 @@ def run_hc_boot(
 
 @cache
 def compile_gate_hc(with_post: bool = True, grid: CoreGrid = TRACK_F_GRID):
+    from .._internal import ascendc
+
+    aot = ascendc.program("hc_gate_post" if with_post else "hc_gate_nopost", grid)
+    if aot is not None:
+        return aot
     t_dim = 6
     workers = grid.num_aiv
     gate_workers = workers - NUM_WORKERS

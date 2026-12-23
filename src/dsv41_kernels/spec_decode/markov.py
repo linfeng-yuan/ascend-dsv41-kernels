@@ -153,6 +153,13 @@ def _opt65_swa_plan5(
 
 @device_program
 def _compile(local: bool, sharded: bool, wide: bool, pause: int, grid: CoreGrid):
+    if pause == 8 and local != sharded:
+        from .._internal import ascendc
+
+        tag = f"markov_{'local' if local else 'sharded'}_{'i64' if wide else 'i32'}"
+        aot = ascendc.program(tag, grid)
+        if aot is not None:
+            return aot
     import cannbotdsl as d
     from cannbotdsl import (
         PIPE,

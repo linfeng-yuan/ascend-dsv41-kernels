@@ -92,6 +92,11 @@ def _post_collapse_hc(x, residual, post, comb, mix, output):
 @device_program
 def _compile_tail_post(rows):
     """Fused native HcPost and HC collapse on 50 or 60 AIVs."""
+    from .._internal import ascendc
+
+    aot = ascendc.program(f"dspark_tail_post_t{rows}")
+    if aot is not None:
+        return aot
     import cannbotdsl as d
     from cannbotdsl import PIPE, Buffer, MemLoc, Tensor, get_block_idx, host, kernel, mem_copy
     from cannbotdsl import dtypes as dt
@@ -350,6 +355,11 @@ def draft_counts(
 @device_program
 def _compile_m9_tail(rows):
     """Six rows, ten 512-wide tiles per row. Keep all four outputs on the caller stream."""
+    from .._internal import ascendc
+
+    aot = ascendc.program(f"dspark_m9_tail_t{rows}")
+    if aot is not None:
+        return aot
     import cannbotdsl as d
     from cannbotdsl import PIPE, Buffer, MemLoc, Tensor, get_block_idx, host, kernel, mem_copy
     from cannbotdsl import dtypes as dt

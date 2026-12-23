@@ -11,13 +11,18 @@ from ..comm.config import VERIFY_INBOX_OFFSET
 
 @device_program
 def compile_fused_verify(
-    idx_int64: bool, stage_config: tuple[int, ...] | None, tagged: bool, pause: int, grid: CoreGrid
+    idx_int64: bool, stage_config: bool | tuple[int, ...] | None, tagged: bool, pause: int, grid: CoreGrid
 ) -> Callable[..., Any]:
     """Compile counted TP8 sampling with optional post-stage and a fixed wire protocol."""
+    stage = bool(stage_config)
+    if pause == 8:
+        from .._internal import ascendc
+
+        tag = f"verify_fused_{'i64' if idx_int64 else 'i32'}_{'staged' if stage else 'plain'}_{'tagged' if tagged else 'ring'}"
+        aot = ascendc.program(tag, grid)
+        if aot is not None:
+            return aot
     inbox_offset = VERIFY_INBOX_OFFSET
-    stage = stage_config is not None
-    if stage:
-        mask_id, page_size, stride, pages, max_len, hist, bin_width = stage_config
     active_readers = 54 if stage else 16
     # The first 48 stats and six RNG owners define the reduction order.
     # At 56 AIVs, two RNG owners stage constants before computing their rows.
@@ -129,7 +134,7 @@ def compile_fused_verify(
         vec_pipe_barrier(PIPE.ALL)
 
     @jit
-    def _stage_constants(b, qslots, qpad, qids, seqstart, otemp, oseeds, temp, seeds, req):
+    def _stage_constants(b, qslots, qpad, qids, seqstart, otemp, oseeds, temp, seeds, req, mask_id):
         if b == stage_base:
             buf = Buffer(MemLoc.UB, dt.int32, make_layout((2048,)))
             with vf(mode="simd"):
@@ -205,6 +210,12 @@ def compile_fused_verify(
         history,
         total,
         bins,
+        page_size,
+        stride,
+        pages,
+        max_len,
+        hist,
+        bin_width,
     ):
         valid = first + 1 if partial == 0 else dt.int64(6)
         if b < 22:
@@ -215,7 +226,7 @@ def compile_fused_verify(
                 here = pos[j]
                 page = dt.int64(
                     scalar.load_bypass(
-                        _gm_view(dt.int64(blocks), pages, dt.int32).ptr(min(here // page_size, dt.int64(pages - 1)))
+                        _gm_view(dt.int64(blocks), 1 << 30, dt.int32).ptr(min(here // page_size, pages - 1))
                     )
                 )
                 if page != 0:
@@ -230,13 +241,13 @@ def compile_fused_verify(
             if here < max_len:
                 page = dt.int64(
                     scalar.load_bypass(
-                        _gm_view(dt.int64(blocks), pages, dt.int32).ptr(min(here // page_size, dt.int64(pages - 1)))
+                        _gm_view(dt.int64(blocks), 1 << 30, dt.int32).ptr(min(here // page_size, pages - 1))
                     )
                 )
                 if page != 0:
                     slot = page * stride + here % page_size
             scalar.vec_store_bypass(_gm_view(dt.int64(qslots), 5, dt.int32).ptr(j), dt.int32(slot))
-            scalar.vec_store_bypass(_gm_view(dt.int64(qpos), 5, dt.int64).ptr(j), min(here, dt.int64(max_len - 1)))
+            scalar.vec_store_bypass(_gm_view(dt.int64(qpos), 5, dt.int64).ptr(j), min(here, max_len - 1))
         elif b < 47:
             j = b - 27
             base = pos[valid - 1] + 1
@@ -248,7 +259,7 @@ def compile_fused_verify(
         elif b == 47:
             base = pos[valid - 1] + 1
             scalar.vec_store_bypass(
-                _gm_view(dt.int64(qlens), 4, dt.int32).ptr(0), dt.int32(min(base + 5, dt.int64(max_len)))
+                _gm_view(dt.int64(qlens), 4, dt.int32).ptr(0), dt.int32(min(base + 5, max_len))
             )
             for j in range_constexpr(1, 4):
                 scalar.vec_store_bypass(_gm_view(dt.int64(qlens), 4, dt.int32).ptr(j), dt.int32(0))
@@ -261,7 +272,7 @@ def compile_fused_verify(
                 token = summary[i * 8 + 5]
                 prior = dt.int64(scalar.load_bypass(_gm_view(dt.int64(total), 4, dt.int32).ptr(req)))
                 scalar.vec_store_bypass(
-                    _gm_view(dt.int64(history), 4 * hist, dt.int32).ptr(req * hist + prior + i), token
+                    _gm_view(dt.int64(history), 1 << 30, dt.int32).ptr(req * hist + prior + i), token
                 )
                 # Update one counter per distinct prefix token before the bonus.
                 owner = dt.int32(1)
@@ -272,22 +283,22 @@ def compile_fused_verify(
                         if j < i:
                             owner = dt.int32(0)
                 if owner != 0:
-                    ptr = _gm_view(dt.int64(bins), 4 * bin_width, dt.int32).ptr(req * bin_width + dt.int64(token))
+                    ptr = _gm_view(dt.int64(bins), 1 << 30, dt.int32).ptr(req * bin_width + dt.int64(token))
                     scalar.vec_store_bypass(ptr, scalar.load_bypass(ptr) + count)
         scalar.data_barrier(scope="gm")
 
     @jit
-    def _stage_bonus(partial, first, req, token, qids, last, total, history, bins, next_prefill):
+    def _stage_bonus(partial, first, req, token, qids, last, total, history, bins, next_prefill, hist, bin_width):
         # Prefix updates, including an earlier occurrence of the bonus, are
         # visible after the second slot producer barrier.
         if partial == 0:
             t = _gm_view(dt.int64(total), 4, dt.int32).ptr(req)
             prior = dt.int64(scalar.load_bypass(t))
-            ptr = _gm_view(dt.int64(bins), 4 * bin_width, dt.int32).ptr(req * bin_width + token)
+            ptr = _gm_view(dt.int64(bins), 1 << 30, dt.int32).ptr(req * bin_width + token)
             scalar.vec_store_bypass(ptr, scalar.load_bypass(ptr) + dt.int32(1))
             scalar.vec_store_bypass(_gm_view(dt.int64(last), 4, dt.int64).ptr(req), token)
             scalar.vec_store_bypass(
-                _gm_view(dt.int64(history), 4 * hist, dt.int32).ptr(req * hist + prior + first), dt.int32(token)
+                _gm_view(dt.int64(history), 1 << 30, dt.int32).ptr(req * hist + prior + first), dt.int32(token)
             )
             scalar.vec_store_bypass(t, dt.int32(prior + first + 1))
             scalar.vec_store_bypass(_gm_view(dt.int64(qids), 5, dt.int32).ptr(0), dt.int32(token))
@@ -524,6 +535,13 @@ def compile_fused_verify(
         otemp,
         oseeds,
         staging,
+        mask_id=0,
+        page_size=128,
+        stride=128,
+        pages=256,
+        max_len=32768,
+        hist=32768,
+        bin_width=129280,
     ):
         b = dt.int64(get_block_idx())
         rank = dt.int64(rank_id)
@@ -554,7 +572,7 @@ def compile_fused_verify(
         partial = dt.int32(1 if seq[0] < prefill[req] else 0)
         if d.const_expr(stage):
             if b >= stage_base and b < stage_base + 4:
-                _stage_constants(b, qslots, qpad, qids, qstart, otemp, oseeds, temp, seeds, req)
+                _stage_constants(b, qslots, qpad, qids, qstart, otemp, oseeds, temp, seeds, req, mask_id)
         _ring_stats(
             x,
             cache,
@@ -681,6 +699,12 @@ def compile_fused_verify(
                             history,
                             total,
                             bins,
+                            page_size,
+                            stride,
+                            pages,
+                            max_len,
+                            hist,
+                            bin_width,
                         )
             if b < 16:
                 lp0 = each[first * 8 + 1]
@@ -849,7 +873,7 @@ def compile_fused_verify(
                 scalar.vec_store_bypass(sizes.ptr(0), dt.int32(first + 1) if partial == 0 else dt.int32(0))
                 scalar.vec_store_bypass(sizes.ptr(1), dt.int32(m - 1 - first) if partial == 0 else dt.int32(0))
                 if d.const_expr(stage):
-                    _stage_bonus(partial, first, req, token, qids, last, total, history, bins, next_prefill)
+                    _stage_bonus(partial, first, req, token, qids, last, total, history, bins, next_prefill, hist, bin_width)
                 _publish(peers, rank, DONE_OFFSET + slot * FLAG_ROW_BYTES, epoch)
                 scalar.vec_store_bypass(_counter(window).ptr(0), epoch + dt.uint64(2))
                 scalar.data_barrier(scope="gm")
@@ -901,6 +925,13 @@ def compile_fused_verify(
         otemp,
         oseeds,
         staging,
+        mask_id=0,
+        page_size=128,
+        stride=128,
+        pages=256,
+        max_len=32768,
+        hist=32768,
+        bin_width=129280,
     ):
         b = dt.int64(get_block_idx())
         rank = dt.int64(rank_id)
@@ -916,7 +947,7 @@ def compile_fused_verify(
         partial = dt.int32(1 if seq[0] < prefill[req] else 0)
         if d.const_expr(stage):
             if b >= stage_base and b < stage_base + 4:
-                _stage_constants(b, qslots, qpad, qids, qstart, otemp, oseeds, temp, seeds, req)
+                _stage_constants(b, qslots, qpad, qids, qstart, otemp, oseeds, temp, seeds, req, mask_id)
         _tagged_stats(
             x,
             cache,
@@ -1054,6 +1085,12 @@ def compile_fused_verify(
                             history,
                             total,
                             bins,
+                            page_size,
+                            stride,
+                            pages,
+                            max_len,
+                            hist,
+                            bin_width,
                         )
             if b < 16:
                 lp0 = each[first * 8 + 1]
@@ -1216,7 +1253,7 @@ def compile_fused_verify(
                 scalar.vec_store_bypass(sizes.ptr(0), dt.int32(first + 1) if partial == 0 else dt.int32(0))
                 scalar.vec_store_bypass(sizes.ptr(1), dt.int32(m - 1 - first) if partial == 0 else dt.int32(0))
                 if d.const_expr(stage):
-                    _stage_bonus(partial, first, req, token, qids, last, total, history, bins, next_prefill)
+                    _stage_bonus(partial, first, req, token, qids, last, total, history, bins, next_prefill, hist, bin_width)
                 scalar.vec_store_bypass(counter, epoch + dt.uint64(1))
                 scalar.data_barrier(scope="gm")
 
@@ -1270,6 +1307,13 @@ def compile_fused_verify(
             otemp: dt.uint64,
             oseeds: dt.uint64,
             staging: dt.uint64,
+            mask_id: dt.int64,
+            page_size: dt.int64,
+            stride: dt.int64,
+            pages: dt.int64,
+            max_len: dt.int64,
+            hist: dt.int64,
+            bin_width: dt.int64,
         ):
             _body(
                 x,
@@ -1317,6 +1361,13 @@ def compile_fused_verify(
                 otemp,
                 oseeds,
                 staging,
+                mask_id,
+                page_size,
+                stride,
+                pages,
+                max_len,
+                hist,
+                bin_width,
             )
 
         @host
@@ -1366,6 +1417,13 @@ def compile_fused_verify(
             otemp: dt.uint64,
             oseeds: dt.uint64,
             staging: dt.uint64,
+            mask_id: dt.int64,
+            page_size: dt.int64,
+            stride: dt.int64,
+            pages: dt.int64,
+            max_len: dt.int64,
+            hist: dt.int64,
+            bin_width: dt.int64,
         ):
             _resolve[workers](
                 x,
@@ -1413,6 +1471,13 @@ def compile_fused_verify(
                 otemp,
                 oseeds,
                 staging,
+                mask_id,
+                page_size,
+                stride,
+                pages,
+                max_len,
+                hist,
+                bin_width,
             )
 
         return d.compile(
@@ -1438,6 +1503,7 @@ def compile_fused_verify(
             d.TensorSpec((2,), dt.int32),
             d.TensorSpec((2,), dt.int64),
             *([dt.uint64] * 25),
+            *([dt.int64] * 7),
         )
 
     else:
@@ -1587,6 +1653,12 @@ def compile_fused_verify(
 @device_program
 def compile_resolve(m: int, pause: int) -> Callable[..., Any]:
     """Compile the uncounted or variable-length TP8 verifier for six or seven rows."""
+    if m == 6 and pause == 8:
+        from .._internal import ascendc
+
+        aot = ascendc.program("verify_resolve_t6")
+        if aot is not None:
+            return aot
     import cannbotdsl as d
     from cannbotdsl import (
         PIPE,

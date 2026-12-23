@@ -257,6 +257,12 @@ def _all_reduce(source: Tensor, output: Tensor, window: Tensor, rank: dtypes.uin
 
 def compile_all_reduce(*, poll_pause_cycles: int = POLL_PAUSE_CYCLES) -> Callable[..., Any]:
     """Compile the TP8 BF16 collective with a fixed device polling interval."""
+    if poll_pause_cycles == POLL_PAUSE_CYCLES:
+        from .._internal import ascendc
+
+        aot = ascendc.program("ubmem_all_reduce")
+        if aot is not None:
+            return aot
     length = dsl.Dim("numel", min=DMA_ELEMENTS, max=MAX_NUMEL, multiple_of=DMA_ELEMENTS)
     data = dsl.TensorSpec((length,), dtypes.bfloat16)
     return dsl.compile(
@@ -322,6 +328,12 @@ def _all_gather(source: Tensor, output: Tensor, window: Tensor, rank: dtypes.uin
 
 def compile_all_gather(*, poll_pause_cycles: int = POLL_PAUSE_CYCLES) -> Callable[..., Any]:
     """Compile the TP8 BF16 collective with a fixed device polling interval."""
+    if poll_pause_cycles == POLL_PAUSE_CYCLES:
+        from .._internal import ascendc
+
+        aot = ascendc.program("ubmem_all_gather")
+        if aot is not None:
+            return aot
     local_len = dsl.Dim("local_numel", min=DMA_ELEMENTS, max=MAX_GATHER_LOCAL_NUMEL, multiple_of=DMA_ELEMENTS)
     out_len = dsl.Dim("out_numel", min=WORLD_SIZE * DMA_ELEMENTS, max=MAX_NUMEL, multiple_of=WORLD_SIZE * DMA_ELEMENTS)
     return dsl.compile(
@@ -477,6 +489,12 @@ def compile_large_all_gather_2d(
     """Compile rank-interleaved BF16 gather over contiguous 32-column tiles."""
     if blocks not in LARGE_AG_GRIDS:
         raise ValueError(f"Unsupported AllGather grid {blocks}")
+    if poll_pause_cycles == POLL_PAUSE_CYCLES:
+        from .._internal import ascendc
+
+        aot = ascendc.program(f"ubmem_{'r18' if strided else 'large'}_ag_2d_b{blocks}")
+        if aot is not None:
+            return aot
     src_len = dsl.Dim(
         "src_numel", min=LARGE_AG_DMA_ELEMENTS, max=LARGE_AG_MAX_LOCAL_NUMEL, multiple_of=LARGE_AG_DMA_ELEMENTS
     )
@@ -648,6 +666,12 @@ def compile_zb_all_gather_2d(
     """Compile the TP8 BF16 collective with a fixed device polling interval."""
     if blocks not in LARGE_AG_GRIDS:
         raise ValueError(f"Unsupported AllGather grid {blocks}")
+    if poll_pause_cycles == POLL_PAUSE_CYCLES:
+        from .._internal import ascendc
+
+        aot = ascendc.program(f"ubmem_zb_ag_2d_b{blocks}")
+        if aot is not None:
+            return aot
     src_len = dsl.Dim(
         "src_numel", min=LARGE_AG_DMA_ELEMENTS, max=LARGE_AG_MAX_LOCAL_NUMEL, multiple_of=LARGE_AG_DMA_ELEMENTS
     )
@@ -818,6 +842,19 @@ def compile_opt62(rows: int, cols: int, base: int) -> Callable[..., Any]:
     """Compile a private-window gather specialization with disjoint banks."""
     if (rows, cols) not in ((6, 640), (6, 3200), (12, 768), (6, 768)):
         raise ValueError("Unexpected OPT-62 shape")
+    from .config import TAGGED_GATHER_BASE
+
+    expected_base = TAGGED_GATHER_BASE
+    for r0, c0 in ((6, 640), (6, 3200), (12, 768), (6, 768)):
+        if (r0, c0) == (rows, cols):
+            if base == expected_base:
+                from .._internal import ascendc
+
+                aot = ascendc.program(f"ubmem_opt62_{rows}x{cols}")
+                if aot is not None:
+                    return aot
+            break
+        expected_base += 4096 + 2 * WORLD_SIZE * r0 * c0 * 4
     # 38,400 B WKV messages are bandwidth sensitive. Keep the ordered
     # data/flag protocol there and tag each 16-bit payload on shorter paths.
     return dsl.compile(

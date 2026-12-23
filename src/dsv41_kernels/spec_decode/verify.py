@@ -303,11 +303,13 @@ def run_tp8_verify_and_sample(
     if stage is not None and not fused:
         raise ValueError("Fused staging requires the six-row int64 table and int32 prefix counts")
     config, extra = stage.fused_arguments(x) if stage is not None else (None, ())
+    if config is not None:
+        extra = (*extra, *config)
     pause = ctx.config.poll_pause_cycles
     w = ctx.private_window() if fused and tagged else ctx.window
     if fused:
         grid = stream_grid(torch.npu.current_stream())
-        resolve = compile_fused_verify(idx_mapping.dtype == torch.int64, config, tagged, pause, grid)
+        resolve = compile_fused_verify(idx_mapping.dtype == torch.int64, config is not None, tagged, pause, grid)
     else:
         resolve = compile_resolve(m, pause)
     scratch = x.new_empty(72, dtype=torch.int32)

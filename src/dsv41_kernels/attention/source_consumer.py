@@ -264,6 +264,12 @@ def compile_source_consumer(
     gm_bridge=False,
 ):
     """Keep stock MXFP4 dot and ordered BF16 accumulation. Fuse only candidate selection."""
+    if not body_only and rows == 6 and ratio == 1 and pdtype == torch.int64 and prefix_stride in (6, 32) and score_ring_depth == 4:
+        from .._internal import ascendc
+
+        aot = ascendc.program(f"src_consumer_c1_s{prefix_stride}", grid)
+        if aot is not None:
+            return aot
     import cannbotdsl as d
     from cannbotdsl import (
         Buffer,
@@ -428,14 +434,14 @@ def compile_source_consumer(
                         page_sf = ksl.next_write()
                         for half in d.range_constexpr(2):
                             at = min(nt * 2 + half, (size - 1) // 64)
-                            addr = dt.int64(table[0, at]) * pitch
+                            addr = dt.int64(table[0, at]) * dt.int64(k.stride[0])
                             kt = from_tensor(k, dt.fp4x2_e2m1, make_layout((64, 128)), offset=addr)
                             st = from_tensor(ks, dt.float8_e8m0, make_layout((64, 4)), offset=addr)
                             mem_copy(tile_slice(page_data, (64, 128), (half, 0)), kt)
                             mem_copy(tile_slice(page_sf, (4, 64), (0, half)), st.permute(1, 0))
                     else:
                         page = table[0, nt]
-                        addr = dt.int64(page) * pitch
+                        addr = dt.int64(page) * dt.int64(k.stride[0])
                         kt = from_tensor(k, dt.fp4x2_e2m1, make_layout((128, 128)), offset=addr)
                         st = from_tensor(ks, dt.float8_e8m0, make_layout((128, 4)), offset=addr)
                         mem_copy(kl.next_write(), kt)
@@ -678,13 +684,16 @@ def compile_source_consumer(
         _reindex[blocks](q, qs, w, k, ks, table, pos, cu, used, cand, length, scores, out, lens)
 
     S = d.TensorSpec
+    idx_pages = d.Dim("IDX_PAGES", min=1)
+    idx_pitch = d.Dim("IDX_PITCH", min=1)
+    idx_cap = d.Dim("IDX_CAP", min=1)
     specs = (
         S((rows * 32, 64), dt.uint8),
         S((rows * 32, 4), dt.uint8),
         S((rows, 32), dt.float32),
-        S((pages, 8192 // ratio), dt.uint8, stride=(pitch, 1)),
-        S((pages, 512 // ratio), dt.uint8, stride=(pitch, 1)),
-        S((1, cap), dt.int32),
+        S((idx_pages, 8192 // ratio), dt.uint8, stride=(idx_pitch, 1)),
+        S((idx_pages, 512 // ratio), dt.uint8, stride=(idx_pitch, 1)),
+        S((1, idx_cap), dt.int32),
         S((rows,), dt.int64 if pdtype == torch.int64 else dt.int32),
         S((2,), dt.int32),
         S((1,), dt.int32),

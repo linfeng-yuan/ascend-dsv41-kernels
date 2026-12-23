@@ -483,6 +483,11 @@ def _r22_finish_greedy(
 
 @device_program
 def _compile_opt65():
+    from .._internal import ascendc
+
+    aot = ascendc.program("opt65_ag")
+    if aot is not None:
+        return aot
     from ..comm.ubmem_dsl import (
         CACHE_NOTALLOC_KEEP,
         PIPE,

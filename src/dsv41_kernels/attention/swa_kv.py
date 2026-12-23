@@ -520,6 +520,11 @@ def _run_ctx3_write(
 
 @functools.lru_cache(maxsize=2)
 def _compiled_ctx3_write(int_slot):
+    from .._internal import ascendc
+
+    aot = ascendc.program("swa_ctx3_i32" if int_slot else "swa_ctx3_i64")
+    if aot is not None:
+        return aot
     n = dsl.Dim("n", min=1, max=1 << 24)
     w = dsl.TensorSpec((512,), dtypes.bfloat16)
     rope = dsl.TensorSpec((n, 64), dtypes.float32)
