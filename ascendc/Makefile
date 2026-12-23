@@ -6,7 +6,7 @@ LIB := libdsv41_ascendc_aot.so
 DESTDIR ?= ../src/dsv41_kernels
 MIX := mix_t5 mix_t6 mix_t6_aux mix_t6_greedy mix_t6_aux_greedy
 TRACK := track_f_head track_f_tail track_f_draft
-UNITS := $(foreach n,28 32 36,$(addsuffix _aic$(n),$(MIX))) $(TRACK) $(foreach n,28 36,$(addsuffix _aic$(n),$(TRACK)))
+UNITS := $(foreach n,28 32 36,$(addsuffix _aic$(n),$(MIX))) $(TRACK) $(foreach n,28 36,$(addsuffix _aic$(n),$(TRACK))) track_f_m1_20l
 SOURCES := $(addprefix generated/,$(addsuffix .asc,$(UNITS)))
 OBJECTS := $(patsubst generated/%.asc,build/%.o,$(SOURCES))
 

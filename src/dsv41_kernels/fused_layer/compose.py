@@ -104,7 +104,7 @@ def compile_fused_decode_layer(spec: FusedLayerSpec):
         mem_copy,
     )
     from cannbotdsl import dtypes as dt
-    from cannbotdsl.ops.sync import BlockSync, cube_pipe_barrier, global_sync_all, onchip_rewind, vec_pipe_barrier
+    from cannbotdsl.ops.sync import BlockSync, cube_pipe_barrier, cube_sync_all, global_sync_all, onchip_rewind, vec_pipe_barrier, vec_sync_all, vec_sync_block_arrive, vec_sync_block_wait
     from cannbotdsl.tensor import make_layout, tile_slice
 
     from ..attention.qsmla_n8_dsl import build_mla_decode_stage, mla_tensor_specs
@@ -372,7 +372,11 @@ def compile_fused_decode_layer(spec: FusedLayerSpec):
                 attn_batch,
                 address,
             )
-            global_sync_all()
+            if is_aiv():
+                vec_sync_block_arrive(PIPE.MTE3, 14, mode=0)
+                vec_sync_block_wait(PIPE.S, 14, mode=0)
+            cube_sync_all()
+            vec_sync_all()
             onchip_rewind(reset_sync_id=False)
             # Rebind in the original allocation order before W4A allocates any L1.
             pre_a = Buffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((1024, 32)), data_format="nz")

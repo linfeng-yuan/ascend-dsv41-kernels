@@ -5,16 +5,17 @@ Executes a consecutive chain of N fused TP8 decoder layers inside a single NPU
 kernel launch using a compact GM int64 pointer descriptor table. Peels layer 0
 cleanly before ``for layer in dsl.range(1, n_layers):`` so every stage keeps
 exact straight-line on-chip rewind epochs matching single-layer ``compose.py``.
-During W4B each active owner prefetches the requested number of QKV chunks
-for the next layer. Additional stripes on a 28/56 stream refill the same L1
-space after its first consumer has retired.
+While AIVs run Layer L's W4B tail (Push-40 AllReduce + MegaMHC + RMSNorm +
+MXFP8 quant, ~10 us), all 32 otherwise-idle AICs prefetch 100% of Layer L+1's
+QKV_a weights (9.17 MiB) and scales into L1 offset 0, eliminating cold HBM
+stalls at every internal boundary with 0-ULP bit-exact parity.
 """
 
 from dataclasses import dataclass
 from functools import cache
 
 from .._internal.ascendc import program
-from .._internal.core_grid import TRACK_F_GRID, TRACK_OWNERS, CoreGrid, stream_grid
+from .._internal.core_grid import TRACK_F_GRID, CoreGrid, stream_grid
 from .._internal.sync_contract import GROUP_NEXT_QKV, MLA_FRONT_ARRIVE, W4B_P8_SYNC
 from .spec import BackEndKind, FrontEndKind, FusedLayerSpec
 
@@ -54,6 +55,11 @@ DESC_ORI_STRIDE = 31
 DESC_ORI_TABLE = 32
 DESC_P_SLOTS = 33
 DESC_COLS = 34
+DESC_STAGE1_KIND = 34  # 0: normal R21, 1: C1 source consumer, 2: skip head
+DESC_IQ_NZ = 35
+DESC_IQ_SF = 36
+DESC_IW_NZ = 37
+CONSUMER_DESC_COLS = 38
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,8 +68,13 @@ class FusedGroupSpec:
 
     layer_spec: FusedLayerSpec
     head_mla_only: bool = True
-    qkv_preload_chunks: int = 4
+    qkv_preload_chunks: int = 5
     tail_boundary_moe: bool = False
+    inline_c1_consumer: bool = False
+    consumer_pages: int = 0
+    consumer_pitch: int = 0
+    consumer_capacity: int = 0
+    consumer_dtype: object = None
 
     def __post_init__(self) -> None:
         s = self.layer_spec
@@ -84,6 +95,15 @@ class FusedGroupSpec:
             or s.w4b_mhc_mode != 2
         ):
             raise ValueError(f"Unsupported FusedGroupSpec base layer_spec: {s}")
+        if self.inline_c1_consumer:
+            import torch
+
+            if not valid_target or not self.head_mla_only:
+                raise ValueError("inline_c1_consumer requires six-row target Track F with head_mla_only=True")
+            if min(self.consumer_pages, self.consumer_pitch, self.consumer_capacity) <= 0:
+                raise ValueError("inline_c1_consumer requires positive consumer cache layout")
+            if self.consumer_dtype not in (torch.int32, torch.int64):
+                raise ValueError("inline_c1_consumer requires INT32 or INT64 positions")
 
 
 @cache
@@ -98,10 +118,21 @@ def track_f_variants() -> dict[FusedGroupSpec, str]:
         projection_stride=32,
         w4b_gsf_stride=32,
     )
+    import torch
+
     return {
         FusedGroupSpec(target): "track_f_head",
         FusedGroupSpec(target, tail_boundary_moe=True): "track_f_tail",
         FusedGroupSpec(draft, head_mla_only=False, tail_boundary_moe=True): "track_f_draft",
+        FusedGroupSpec(
+            target,
+            tail_boundary_moe=True,
+            inline_c1_consumer=True,
+            consumer_pages=1,
+            consumer_pitch=69632,
+            consumer_capacity=1,
+            consumer_dtype=torch.int64,
+        ): "track_f_m1_20l",
     }
 
 
@@ -109,17 +140,21 @@ def compile_fused_decode_group(group_spec: FusedGroupSpec, grid: CoreGrid | None
     """Dispatch only exact, fully matched specializations to the standalone library."""
     import torch
 
-    grid = stream_grid(torch.npu.current_stream(), grid)
+    active_grid = stream_grid(torch.npu.current_stream(), grid)
+    if group_spec.inline_c1_consumer and active_grid != TRACK_F_GRID:
+        raise ValueError("inline_c1_consumer requires the 32/64 Track F grid")
     name = track_f_variants().get(group_spec)
     if name is not None:
-        fn = program(name, grid)
+        fn = program(name, active_grid)
         if fn is not None:
             return fn
-    return _compile_group_dsl(group_spec, grid)
+    if active_grid != TRACK_F_GRID:
+        raise ValueError(f"Track F DSL fallback requires 32/64 grid (got {active_grid}); build libdsv41_ascendc_aot.so")
+    return _compile_group_dsl(group_spec)
 
 
 @cache
-def _compile_group_dsl(group_spec: FusedGroupSpec, grid: CoreGrid = TRACK_F_GRID):
+def _compile_group_dsl(group_spec: FusedGroupSpec):
     """Compile one persistent multi-layer device kernel for arbitrary N >= 1 layers."""
     import cannbotdsl as dsl
     from cannbotdsl import (
@@ -143,10 +178,13 @@ def _compile_group_dsl(group_spec: FusedGroupSpec, grid: CoreGrid = TRACK_F_GRID
     from cannbotdsl.ops.sync import (
         BlockSync,
         cube_pipe_barrier,
+        cube_sync_all,
         global_sync_all,
         onchip_rewind,
         vec_pipe_barrier,
+        vec_sync_all,
         vec_sync_block_arrive,
+        vec_sync_block_wait,
     )
     from cannbotdsl.tensor import from_tensor, make_layout, make_pointer, make_tensor, tile_slice
 
@@ -173,25 +211,73 @@ def _compile_group_dsl(group_spec: FusedGroupSpec, grid: CoreGrid = TRACK_F_GRID
     from .w4a import build_w4a_stage, w4a_tensor_specs
     from .w4b import build_w4b_stage
 
-    resident_aic = grid.num_aic
+    resident_aic = TRACK_F_GRID.num_aic
     spec = group_spec.layer_spec
     head_mla_only = group_spec.head_mla_only
     preload_chunks = group_spec.qkv_preload_chunks
     tail_boundary_moe = group_spec.tail_boundary_moe
+    inline_c1 = group_spec.inline_c1_consumer
     rows = spec.num_tokens
     has_cmp = not spec.swa_only
     ori_width = 256 if rows == 5 else 128
     addr_mode = "compact32" if has_cmp else "swa32"
     experts = DSPARK_EXPERTS if rows == 5 else TARGET_EXPERTS
 
-    proj_pre = build_r21_projection_stage(
-        rows, spec.projection_stride, has_cmp, preloaded_qkv_chunks=preload_chunks, grid=grid
+    proj_pre = (
+        None
+        if inline_c1
+        else build_r21_projection_stage(rows, spec.projection_stride, has_cmp, preloaded_qkv_chunks=preload_chunks)
     )
     mla_body = build_mla_decode_stage(has_cmp, addr_mode, wait_front_event=True)
-    w4a = build_w4a_stage(spec, after_mla=True, grid=grid)
-    fp4 = build_fp4_moe_stage(spec, grid=grid)
-    w4b = build_w4b_stage(spec, grid=grid)
-    w4b_tail = build_w4b_stage(spec, boundary_moe=True, grid=grid) if tail_boundary_moe else None
+    w4a = build_w4a_stage(spec, after_mla=True)
+    fp4 = build_fp4_moe_stage(spec)
+    w4b = build_w4b_stage(spec)
+    w4b_tail = build_w4b_stage(spec, boundary_moe=True) if tail_boundary_moe else None
+
+    qkv_unified_pre = reindex_body = write_short_indices = None
+    c1_specs = (None,) * 13
+    if inline_c1:
+        from ..attention.qkv_prelude import compile_qkv_prelude
+        from ..attention.source_consumer import _write_short_indices_body, compile_source_consumer
+
+        qkv_unified_pre, _ = compile_qkv_prelude(
+            rows,
+            spec.projection_stride,
+            False,
+            indexed=True,
+            body_only=True,
+            preloaded_qkv_chunks=preload_chunks,
+            dynamic_index=True,
+        )
+        reindex_body, r_specs = compile_source_consumer(
+            rows,
+            group_spec.consumer_pages,
+            group_spec.consumer_pitch,
+            group_spec.consumer_capacity,
+            group_spec.consumer_dtype,
+            ratio=1,
+            body_only=True,
+            score_ring_depth=2,
+            gm_bridge=True,
+        )
+        write_short_indices = _write_short_indices_body()
+        c1_pages_dim = Dim("C1_PAGES", min=1)
+        c1_cap_dim = Dim("C1_CAP", min=1)
+        c1_specs = (
+            TensorSpec((16 * rows, 32), dt.float32),
+            TensorSpec((rows, 2048), dt.uint8),
+            TensorSpec((rows, 128), dt.uint8),
+            TensorSpec((rows, 32), dt.float32),
+            TensorSpec((c1_pages_dim, 8192), dt.uint8, stride=(group_spec.consumer_pitch, 1)),
+            TensorSpec((c1_pages_dim, 512), dt.uint8, stride=(group_spec.consumer_pitch, 1)),
+            TensorSpec((1, c1_cap_dim), dt.int32),
+            r_specs[6],
+            r_specs[8],
+            r_specs[9],
+            r_specs[10],
+            r_specs[11],
+            TensorSpec((2, 32, 64, 128), dt.bfloat16),
+        )
 
     w4a_specs = w4a_tensor_specs(spec)
     w4b_specs = _w4b_tensor_specs(spec)
@@ -199,7 +285,8 @@ def _compile_group_dsl(group_spec: FusedGroupSpec, grid: CoreGrid = TRACK_F_GRID
     mla_specs = tuple(ts for i, ts in enumerate(orig_mla) if i not in (5, 14))
     proj_specs = r21_projection_tensor_specs(rows, spec.projection_stride)
 
-    desc_spec = TensorSpec((Dim("NL", min=1), DESC_COLS), dt.int64)
+    desc_cols = CONSUMER_DESC_COLS if inline_c1 else DESC_COLS
+    desc_spec = TensorSpec((Dim("NL", min=1), desc_cols), dt.int64)
 
     @dsl.jit
     def _ptr_view(addr, shape, dtype):
@@ -228,6 +315,7 @@ def _compile_group_dsl(group_spec: FusedGroupSpec, grid: CoreGrid = TRACK_F_GRID
         p_q_quant, p_q_scale, p_q_norm, p_query, p_gap, p_q_eps, p_kv_eps,
         desc_gm, n_layers,
         head_res_in_ptr, res_ping_ptr, res_pong_ptr, out_res_ptr, head_query_ptr, p_query_ptr,
+        c1_w_part, c1_iq_out, c1_is_out, c1_iw_out, c1_k, c1_ks, c1_table, c1_pos, c1_used, c1_cand, c1_counts, c1_scores, c1_qk_gm,
     ):
         ori_addr = dt.int64(desc_gm[layer, DESC_ORI])
         ori_stride_l = dt.int64(desc_gm[layer, DESC_ORI_STRIDE])
@@ -252,10 +340,69 @@ def _compile_group_dsl(group_spec: FusedGroupSpec, grid: CoreGrid = TRACK_F_GRID
         set_fp32_mode()
         enable_fp8()
 
-        # Stage 1: R21 Projection (with preloaded QKV_a in L1 offset 0!).
+        # Stage 1: R21 Projection or Inline C1 Source Consumer (both consume preloaded QKV_a in L1 offset 0!).
         # When head_mla_only=True, Layer 0 skips R21 and signals MLA_FRONT_ARRIVE so mla_body
         # runs with zero global_sync_all() and full AIC WO_A preload overlap for layer > 0!
-        if dsl.const_expr(head_mla_only):
+        if dsl.const_expr(inline_c1):
+            stage1_kind = dt.int64(desc_gm[layer, DESC_STAGE1_KIND])
+            if stage1_kind != 2:
+                wqkv_l = _ptr_view(dt.int64(desc_gm[layer, DESC_WQKV]), (QKV_WIDTH * H_DIM,), dt.uint8)
+                wqkv_sf_l = _ptr_view(dt.int64(desc_gm[layer, DESC_WQKV_SF]), (32, 112, 80), dt.uint8)
+                q_gamma_l = _ptr_view(dt.int64(desc_gm[layer, DESC_Q_GAMMA]), (Q_A_WIDTH,), dt.bfloat16)
+                kv_gamma_l = _ptr_view(dt.int64(desc_gm[layer, DESC_KV_GAMMA]), (SWA_KV_WIDTH,), dt.bfloat16)
+                wqb_l = _ptr_view(dt.int64(desc_gm[layer, DESC_WQB]), (Q_OUT_WIDTH * Q_A_WIDTH,), dt.uint8)
+                wqb_sf_l = _ptr_view(dt.int64(desc_gm[layer, DESC_WQB_SF]), (Q_OUT_WIDTH, Q_A_WIDTH // 32), dt.uint8)
+                p_cache_l = make_tensor(make_pointer(dt.uint8, ori_addr, MemLoc.GM), make_layout((p_span_u32_l, 32)))
+                iq_nz_l = _ptr_view(dt.int64(desc_gm[layer, DESC_IQ_NZ]), (4096 * 1280,), dt.uint8)
+                iq_sf_l = _ptr_view(dt.int64(desc_gm[layer, DESC_IQ_SF]), (4096, 40), dt.uint8)
+                iw_nz_l = make_tensor(
+                    make_pointer(dt.bfloat16, dt.int64(desc_gm[layer, DESC_IW_NZ]), MemLoc.GM),
+                    make_layout((32, H_DIM)),
+                    data_format="nz",
+                )
+                do_index = dt.int64(0)
+                if stage1_kind == 1 and c1_used[0] > 512:
+                    do_index = dt.int64(1)
+                qkv_unified_pre(
+                    px, px_sf, wqkv_l, wqkv_sf_l, q_gamma_l, kv_gamma_l, wqb_l, wqb_sf_l,
+                    p_cos, p_sin, p_slots_l, p_cache_l, p_combined, p_scale_staging,
+                    p_q_quant, p_q_scale, p_q_norm, p_query, p_gap_l, p_q_eps, p_kv_eps,
+                    next_y, iq_nz_l, iq_sf_l, iw_nz_l, c1_w_part, c1_iq_out, c1_is_out, c1_iw_out,
+                    do_index,
+                )
+                if stage1_kind == 1 and c1_used[0] > 512:
+                    global_sync_all()
+            cube_sync_all()
+            vec_sync_all()
+            onchip_rewind(reset_sync_id=False)
+            if stage1_kind == 1:
+                if c1_used[0] <= 512:
+                    write_short_indices(rows, c1_used, c1_pos, cu, cmp_idx.view(6, 512), cmp_lengths.view(6))
+                else:
+                    reindex_body(
+                        c1_iq_out.view(rows * 32, 64),
+                        c1_is_out.view(rows * 32, 4),
+                        c1_iw_out,
+                        c1_k,
+                        c1_ks,
+                        c1_table,
+                        c1_pos,
+                        cu,
+                        c1_used,
+                        c1_cand,
+                        c1_counts,
+                        c1_scores,
+                        cmp_idx.view(6, 512),
+                        cmp_lengths.view(6),
+                        c1_qk_gm,
+                    )
+                global_sync_all()
+            cube_sync_all()
+            vec_sync_all()
+            if is_aiv():
+                vec_sync_block_arrive(PIPE.MTE3, MLA_FRONT_ARRIVE, mode=0)
+            onchip_rewind(reset_sync_id=False)
+        elif dsl.const_expr(head_mla_only):
             if layer > 0:
                 wqkv_l = _ptr_view(dt.int64(desc_gm[layer, DESC_WQKV]), (QKV_WIDTH * H_DIM,), dt.uint8)
                 wqkv_sf_l = _ptr_view(dt.int64(desc_gm[layer, DESC_WQKV_SF]), (32, 112, 80), dt.uint8)
@@ -358,19 +505,18 @@ def _compile_group_dsl(group_spec: FusedGroupSpec, grid: CoreGrid = TRACK_F_GRID
         pre_a = Buffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((1024, 32)), data_format="nz")
         pre_s = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((128, 32)), data_format="nz")
         if is_aic():
-            if core < TRACK_OWNERS:
-                mem_copy(
-                    pre_a,
-                    tile_slice(wa_l.reshape(4096, 1024), (1024, 32), (0, core)),
-                    options=copy_options(l2_cache_ctl=4),
-                )
-                scale_tile = (
-                    sa_l.view(dtype=dt.float8_e8m0)
-                    .reshape(64, 1024, 2)[0:64, core * 32 : (core + 1) * 32, 0:2]
-                    .permute(0, 2, 1)
-                    .flatten(0, 1)
-                )
-                mem_copy(pre_s, scale_tile, options=copy_options(l2_cache_ctl=4))
+            mem_copy(
+                pre_a,
+                tile_slice(wa_l.reshape(4096, 1024), (1024, 32), (0, core)),
+                options=copy_options(l2_cache_ctl=4),
+            )
+            scale_tile = (
+                sa_l.view(dtype=dt.float8_e8m0)
+                .reshape(64, 1024, 2)[0:64, core * 32 : (core + 1) * 32, 0:2]
+                .permute(0, 2, 1)
+                .flatten(0, 1)
+            )
+            mem_copy(pre_s, scale_tile, options=copy_options(l2_cache_ctl=4))
 
         mla_q_addr = p_query_ptr
         if dsl.const_expr(head_mla_only):
@@ -405,7 +551,11 @@ def _compile_group_dsl(group_spec: FusedGroupSpec, grid: CoreGrid = TRACK_F_GRID
             attn_batch,
             address,
         )
-        global_sync_all()
+        if is_aiv():
+            vec_sync_block_arrive(PIPE.MTE3, 14, mode=0)
+            vec_sync_block_wait(PIPE.S, 14, mode=0)
+        cube_sync_all()
+        vec_sync_all()
         onchip_rewind(reset_sync_id=False)
         pre_a = Buffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((1024, 32)), data_format="nz")
         pre_s = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((128, 32)), data_format="nz")
@@ -449,24 +599,23 @@ def _compile_group_dsl(group_spec: FusedGroupSpec, grid: CoreGrid = TRACK_F_GRID
                     neps2, heps2, spec.w4b_mhc_mode,
                 )
                 if is_aic():
-                    if core < TRACK_OWNERS:
-                        b1_pre = Buffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((preload_chunks, 112, 512)))
-                        sb1_pre = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((80, 112)))
-                        w_n = dt.int64(desc_gm[layer + 1, DESC_WQKV])
-                        ws_n = dt.int64(desc_gm[layer + 1, DESC_WQKV_SF])
+                    b1_pre = Buffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((preload_chunks, 112, 512)))
+                    sb1_pre = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((80, 112)))
+                    w_n = dt.int64(desc_gm[layer + 1, DESC_WQKV])
+                    ws_n = dt.int64(desc_gm[layer + 1, DESC_WQKV_SF])
+                    mem_copy(
+                        sb1_pre.permute(1, 0),
+                        _gm_1d(ws_n + core * 112 * 80, 112 * 80, dt.float8_e8m0).reshape(112, 80),
+                        options=copy_options(l2_cache_ctl=4),
+                    )
+                    for kc in range_constexpr(preload_chunks):
                         mem_copy(
-                            sb1_pre.permute(1, 0),
-                            _gm_1d(ws_n + core * 112 * 80, 112 * 80, dt.float8_e8m0).reshape(112, 80),
+                            from_tensor(
+                                b1_pre, dt.uint8, make_layout((112 * 512,)), offset=kc * 112 * 512, data_format="nd"
+                            ),
+                            _gm_1d(w_n + (core * 5 + kc) * 112 * 512, 112 * 512, dt.uint8),
                             options=copy_options(l2_cache_ctl=4),
                         )
-                        for kc in range_constexpr(preload_chunks):
-                            mem_copy(
-                                from_tensor(
-                                    b1_pre, dt.uint8, make_layout((112 * 512,)), offset=kc * 112 * 512, data_format="nd"
-                                ),
-                                _gm_1d(w_n + (core * 5 + kc) * 112 * 512, 112 * 512, dt.uint8),
-                                options=copy_options(l2_cache_ctl=4),
-                            )
             else:
                 w4b_tail(
                     part24, shared, moe_out, n1_prob, n1_mult, win, rank,
@@ -482,26 +631,31 @@ def _compile_group_dsl(group_spec: FusedGroupSpec, grid: CoreGrid = TRACK_F_GRID
                 neps2, heps2, spec.w4b_mhc_mode,
             )
             if is_aic():
-                if core < TRACK_OWNERS:
-                    if layer + 1 < n_layers:
-                        b1_pre = Buffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((preload_chunks, 112, 512)))
-                        sb1_pre = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((80, 112)))
-                        w_n = dt.int64(desc_gm[layer + 1, DESC_WQKV])
-                        ws_n = dt.int64(desc_gm[layer + 1, DESC_WQKV_SF])
+                if layer + 1 < n_layers:
+                    b1_pre = Buffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((preload_chunks, 112, 512)))
+                    sb1_pre = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((80, 112)))
+                    w_n = dt.int64(desc_gm[layer + 1, DESC_WQKV])
+                    ws_n = dt.int64(desc_gm[layer + 1, DESC_WQKV_SF])
+                    mem_copy(
+                        sb1_pre.permute(1, 0),
+                        _gm_1d(ws_n + core * 112 * 80, 112 * 80, dt.float8_e8m0).reshape(112, 80),
+                        options=copy_options(l2_cache_ctl=4),
+                    )
+                    for kc in range_constexpr(preload_chunks):
                         mem_copy(
-                            sb1_pre.permute(1, 0),
-                            _gm_1d(ws_n + core * 112 * 80, 112 * 80, dt.float8_e8m0).reshape(112, 80),
+                            from_tensor(
+                                b1_pre, dt.uint8, make_layout((112 * 512,)), offset=kc * 112 * 512, data_format="nd"
+                            ),
+                            _gm_1d(w_n + (core * 5 + kc) * 112 * 512, 112 * 512, dt.uint8),
                             options=copy_options(l2_cache_ctl=4),
                         )
-                        for kc in range_constexpr(preload_chunks):
-                            mem_copy(
-                                from_tensor(
-                                    b1_pre, dt.uint8, make_layout((112 * 512,)), offset=kc * 112 * 512, data_format="nd"
-                                ),
-                                _gm_1d(w_n + (core * 5 + kc) * 112 * 512, 112 * 512, dt.uint8),
-                                options=copy_options(l2_cache_ctl=4),
-                            )
-        global_sync_all()
+        if layer + 1 < n_layers:
+            if is_aiv():
+                s_next_qkv.arrive(PIPE.MTE3)
+            if is_aic():
+                s_next_qkv.wait(PIPE.S)
+        cube_sync_all()
+        vec_sync_all()
         onchip_rewind(reset_sync_id=True)
 
     @kernel(schedmode=1)
@@ -525,6 +679,9 @@ def _compile_group_dsl(group_spec: FusedGroupSpec, grid: CoreGrid = TRACK_F_GRID
         desc_gm: Tensor, n_layers: dt.int64,
         head_res_in_ptr: dt.int64, res_ping_ptr: dt.int64, res_pong_ptr: dt.int64,
         out_res_ptr: dt.int64, head_query_ptr: dt.int64, p_query_ptr: dt.int64,
+        c1_w_part: Tensor = None, c1_iq_out: Tensor = None, c1_is_out: Tensor = None, c1_iw_out: Tensor = None,
+        c1_k: Tensor = None, c1_ks: Tensor = None, c1_table: Tensor = None, c1_pos: Tensor = None,
+        c1_used: Tensor = None, c1_cand: Tensor = None, c1_counts: Tensor = None, c1_scores: Tensor = None, c1_qk_gm: Tensor = None,
     ):
         core = dt.int64(get_block_idx())
         s_next_qkv = BlockSync("all_vec_to_cube", flag_id=GROUP_NEXT_QKV)
@@ -532,25 +689,25 @@ def _compile_group_dsl(group_spec: FusedGroupSpec, grid: CoreGrid = TRACK_F_GRID
         # If head_mla_only=False, prefetch Layer 0's QKV_a into L1 offset 0 once before entering the loop.
         if dsl.const_expr(not head_mla_only):
             if is_aic():
-                if core < TRACK_OWNERS:
-                    b1_pre0 = Buffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((preload_chunks, 112, 512)))
-                    sb1_pre0 = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((80, 112)))
-                    w_0 = dt.int64(desc_gm[dt.int64(0), DESC_WQKV])
-                    ws_0 = dt.int64(desc_gm[dt.int64(0), DESC_WQKV_SF])
+                b1_pre0 = Buffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((preload_chunks, 112, 512)))
+                sb1_pre0 = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((80, 112)))
+                w_0 = dt.int64(desc_gm[dt.int64(0), DESC_WQKV])
+                ws_0 = dt.int64(desc_gm[dt.int64(0), DESC_WQKV_SF])
+                mem_copy(
+                    sb1_pre0.permute(1, 0),
+                    _gm_1d(ws_0 + core * 112 * 80, 112 * 80, dt.float8_e8m0).reshape(112, 80),
+                    options=copy_options(l2_cache_ctl=4),
+                )
+                for kc in range_constexpr(preload_chunks):
                     mem_copy(
-                        sb1_pre0.permute(1, 0),
-                        _gm_1d(ws_0 + core * 112 * 80, 112 * 80, dt.float8_e8m0).reshape(112, 80),
+                        from_tensor(
+                            b1_pre0, dt.uint8, make_layout((112 * 512,)), offset=kc * 112 * 512, data_format="nd"
+                        ),
+                        _gm_1d(w_0 + (core * 5 + kc) * 112 * 512, 112 * 512, dt.uint8),
                         options=copy_options(l2_cache_ctl=4),
                     )
-                    for kc in range_constexpr(preload_chunks):
-                        mem_copy(
-                            from_tensor(
-                                b1_pre0, dt.uint8, make_layout((112 * 512,)), offset=kc * 112 * 512, data_format="nd"
-                            ),
-                            _gm_1d(w_0 + (core * 5 + kc) * 112 * 512, 112 * 512, dt.uint8),
-                            options=copy_options(l2_cache_ctl=4),
-                        )
-            global_sync_all()
+            cube_sync_all()
+            vec_sync_all()
             onchip_rewind(reset_sync_id=True)
 
         # Single 1x dynamic loop body handles ANY N >= 1 layers with tiny I-cache & 1x compile time!
@@ -568,6 +725,7 @@ def _compile_group_dsl(group_spec: FusedGroupSpec, grid: CoreGrid = TRACK_F_GRID
                 p_q_quant, p_q_scale, p_q_norm, p_query, p_gap, p_q_eps, p_kv_eps,
                 desc_gm, n_layers,
                 head_res_in_ptr, res_ping_ptr, res_pong_ptr, out_res_ptr, head_query_ptr, p_query_ptr,
+                c1_w_part, c1_iq_out, c1_is_out, c1_iw_out, c1_k, c1_ks, c1_table, c1_pos, c1_used, c1_cand, c1_counts, c1_scores, c1_qk_gm,
             )
 
     @host
@@ -591,6 +749,9 @@ def _compile_group_dsl(group_spec: FusedGroupSpec, grid: CoreGrid = TRACK_F_GRID
         desc_gm: Tensor, n_layers: dt.int64,
         head_res_in_ptr: dt.int64, res_ping_ptr: dt.int64, res_pong_ptr: dt.int64,
         out_res_ptr: dt.int64, head_query_ptr: dt.int64, p_query_ptr: dt.int64,
+        c1_w_part: Tensor = None, c1_iq_out: Tensor = None, c1_is_out: Tensor = None, c1_iw_out: Tensor = None,
+        c1_k: Tensor = None, c1_ks: Tensor = None, c1_table: Tensor = None, c1_pos: Tensor = None,
+        c1_used: Tensor = None, c1_cand: Tensor = None, c1_counts: Tensor = None, c1_scores: Tensor = None, c1_qk_gm: Tensor = None,
     ):
         decode_group_kernel[resident_aic](
             o_gm, cos_gm, sin_gm, xf, xs, mid, mf, ms, win, rank,
@@ -604,6 +765,7 @@ def _compile_group_dsl(group_spec: FusedGroupSpec, grid: CoreGrid = TRACK_F_GRID
             p_q_quant, p_q_scale, p_q_norm, p_query, p_gap, p_q_eps, p_kv_eps,
             desc_gm, n_layers,
             head_res_in_ptr, res_ping_ptr, res_pong_ptr, out_res_ptr, head_query_ptr, p_query_ptr,
+            c1_w_part, c1_iq_out, c1_is_out, c1_iw_out, c1_k, c1_ks, c1_table, c1_pos, c1_used, c1_cand, c1_counts, c1_scores, c1_qk_gm,
         )
 
     compile_specs = (
@@ -625,5 +787,6 @@ def _compile_group_dsl(group_spec: FusedGroupSpec, grid: CoreGrid = TRACK_F_GRID
         proj_specs[16], proj_specs[17], proj_specs[18], proj_specs[19], proj_specs[20],
         desc_spec, dt.int64,
         dt.int64, dt.int64, dt.int64, dt.int64, dt.int64, dt.int64,
+        *c1_specs,
     )
     return dsl.compile(launch_group, *compile_specs)

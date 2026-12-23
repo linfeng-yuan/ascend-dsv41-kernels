@@ -40,9 +40,7 @@ def export(raw, out, *, reuse, only):
             name = f"mix_t{rows}" + ("_aux" if aux else "") + ("_greedy" if greedy else "")
             cases[f"{name}_aic{n}"] = (_compile_mix_dsl.__wrapped__, (rows, aux, greedy, CoreGrid(n, 2 * n)))
     for spec, name in track_f_variants().items():
-        for n in SUPPORTED_AIC:
-            tag = name if n == 32 else f"{name}_aic{n}"
-            cases[tag] = (_compile_group_dsl.__wrapped__, (spec, CoreGrid(n, 2 * n)))
+        cases[name] = (_compile_group_dsl.__wrapped__, (spec,))
 
     def capture(self, c_code, *args, **kwargs):
         if self.npu_arch != "dav-3510" or self.barall or self.disable_function_merging:
@@ -51,17 +49,7 @@ def export(raw, out, *, reuse, only):
 
     raw.mkdir(exist_ok=True, parents=True)
     out.mkdir(exist_ok=True, parents=True)
-    # The tuned 32-core group units are maintained in AscendC. A generic
-    # lowering is useful for comparison but regresses the production path.
-    pinned = set(track_f_variants().values())
     for tag in only or cases:
-        if not only and tag in pinned:
-            src = Path(__file__).resolve().parent / "generated" / f"{tag}.asc"
-            target = out / src.name
-            if target.resolve() != src:
-                target.write_bytes(src.read_bytes())
-            print(tag, "preserved AscendC specialization", flush=True)
-            continue
         build, args = cases[tag]
         path = raw / f"{tag}.asc"
         with patch.object(dsl, "compile", lambda host, *specs: tensor_layouts(specs)):
@@ -87,9 +75,7 @@ if __name__ == "__main__":
     parser.add_argument("--raw", type=Path, default=Path("build/raw"))
     parser.add_argument("--out", type=Path, default=Path("generated"))
     parser.add_argument("--reuse", action="store_true", help="Reuse known matching raw exports")
-    parser.add_argument(
-        "--only", nargs="+", help="Explicitly lower these units, even pinned Track F 32 specializations"
-    )
+    parser.add_argument("--only", nargs="+")
     options = parser.parse_args()
     with tempfile.TemporaryDirectory() as cache:
         os.environ["CANNBOTDSL_CACHE_DIR"] = cache

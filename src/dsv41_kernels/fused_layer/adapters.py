@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -586,12 +587,29 @@ def launch_fused_layer(
     return y, res.next_mhc
 
 
+@dataclass(frozen=True, slots=True)
+class C1ConsumerGroupContext:
+    """Shared C1 source cache and candidate buffers for inline L24/28/32/36 consumers."""
+
+    key: torch.Tensor
+    key_scales: torch.Tensor
+    table: torch.Tensor
+    positions: torch.Tensor
+    used: torch.Tensor
+    candidates: torch.Tensor
+    counts: torch.Tensor
+
+
 def build_fused_group_descriptor(
     layer_entries: list[tuple[W4AInputs, MLATensors, MHCInputs, MHCInputs, Any, R21FrontBundle]],
     device: torch.device,
+    *,
+    stage1_kinds: list[int] | tuple[int, ...] | None = None,
+    consumer_weights: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None] | None = None,
 ) -> torch.Tensor:
-    """Pack static per-layer weight & KV-cache pointers into an immutable [N, 31] int64 GM table."""
+    """Pack static per-layer weight & KV-cache pointers into an immutable [N, 34] or [N, 38] int64 GM table."""
     from .group_compose import (
+        CONSUMER_DESC_COLS,
         DESC_BS,
         DESC_BS2,
         DESC_COLS,
@@ -599,6 +617,9 @@ def build_fused_group_descriptor(
         DESC_FN2,
         DESC_GAMMA,
         DESC_GAMMA2,
+        DESC_IQ_NZ,
+        DESC_IQ_SF,
+        DESC_IW_NZ,
         DESC_KV_GAMMA,
         DESC_N1_A,
         DESC_N1_GW,
@@ -617,6 +638,7 @@ def build_fused_group_descriptor(
         DESC_SC,
         DESC_SC2,
         DESC_SINKS,
+        DESC_STAGE1_KIND,
         DESC_SZ,
         DESC_W2,
         DESC_W13,
@@ -629,9 +651,15 @@ def build_fused_group_descriptor(
         DESC_Z,
     )
 
+    has_c1 = stage1_kinds is not None
+    if has_c1 and len(stage1_kinds) != len(layer_entries):
+        raise ValueError("stage1_kinds length must match layer_entries")
+    if consumer_weights is not None and len(consumer_weights) != len(layer_entries):
+        raise ValueError("consumer_weights length must match layer_entries")
+    ncols = CONSUMER_DESC_COLS if has_c1 else DESC_COLS
     rows = []
-    for w4a, mla, cur_mhc, nxt_mhc, moe, front in layer_entries:
-        row = [0] * DESC_COLS
+    for idx, (w4a, mla, cur_mhc, nxt_mhc, moe, front) in enumerate(layer_entries):
+        row = [0] * ncols
         row[DESC_WQKV] = front.qkv_weight.data_ptr()
         row[DESC_WQKV_SF] = front.qkv_scale.data_ptr()
         row[DESC_Q_GAMMA] = front.q_gamma.data_ptr()
@@ -667,6 +695,13 @@ def build_fused_group_descriptor(
         row[DESC_SC2] = nxt.scale.data_ptr()
         row[DESC_BS2] = nxt.base.data_ptr()
         row[DESC_GAMMA2] = nxt.gamma.data_ptr()
+        if has_c1:
+            row[DESC_STAGE1_KIND] = int(stage1_kinds[idx])
+            if consumer_weights is not None and consumer_weights[idx] is not None:
+                iq_nz, iq_sf, iw_nz = consumer_weights[idx]
+                row[DESC_IQ_NZ] = iq_nz.data_ptr()
+                row[DESC_IQ_SF] = iq_sf.data_ptr()
+                row[DESC_IW_NZ] = iw_nz.data_ptr()
         rows.append(row)
     return torch.tensor(rows, dtype=torch.int64, device=device)
 
@@ -685,6 +720,7 @@ def launch_fused_decode_group(
     x: torch.Tensor,
     *,
     cpu_group: Any = None,
+    consumer_context: C1ConsumerGroupContext | None = None,
 ) -> tuple[MHCOutputs, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Launch Track F multi-layer persistent decode superkernel for N >= 2 consecutive layers.
 
@@ -695,22 +731,24 @@ def launch_fused_decode_group(
     from .._internal.core_grid import stream_grid
     from ..attention.qsmla_n8 import fused_mla_workspace_bytes
     from ..comm import wait_for_ubmem_producer
-    from .group_compose import DESC_COLS, compile_fused_decode_group
+    from .group_compose import CONSUMER_DESC_COLS, DESC_COLS, compile_fused_decode_group
 
     grid = stream_grid(torch.npu.current_stream(x.device))
-
     if (
         (group_spec, grid) not in _WARMED_FUSED_SPECS
         and cpu_group is not None
         and torch.distributed.is_initialized()
         and not torch.npu.is_current_stream_capturing()
     ):
-        compile_fused_decode_group(group_spec)
+        compile_fused_decode_group(group_spec, grid)
         torch.distributed.barrier(group=cpu_group)
         _WARMED_FUSED_SPECS.add((group_spec, grid))
 
-    if desc_gm.dtype != torch.int64 or desc_gm.ndim != 2 or desc_gm.shape[1] != DESC_COLS:
-        raise ValueError(f"Track F requires int64 descriptors with {DESC_COLS} columns")
+    expected_cols = CONSUMER_DESC_COLS if group_spec.inline_c1_consumer else DESC_COLS
+    if desc_gm.dtype != torch.int64 or desc_gm.ndim != 2 or desc_gm.shape[1] != expected_cols:
+        raise ValueError(f"Track F requires int64 descriptors with {expected_cols} columns")
+    if group_spec.inline_c1_consumer and consumer_context is None:
+        raise ValueError("inline_c1_consumer requires consumer_context")
     if not 1 <= n_layers <= desc_gm.shape[0] or desc_gm.device != x.device or not desc_gm.is_contiguous():
         raise ValueError("Invalid Track F descriptor storage or layer count")
     rows = group_spec.layer_spec.num_tokens
@@ -851,9 +889,86 @@ def launch_fused_decode_group(
             head_front.query.data_ptr(),
         )
     )
-    compile_fused_decode_group(group_spec)(*call_args)
+    if group_spec.inline_c1_consumer:
+        assert consumer_context is not None
+        c1_w_part = x.new_empty((16 * rows, 32), dtype=torch.float32)
+        c1_iq_out = x.new_empty((rows, 2048), dtype=torch.uint8)
+        c1_is_out = x.new_empty((rows, 128), dtype=torch.uint8)
+        c1_iw_out = x.new_empty((rows, 32), dtype=torch.float32)
+        c1_scores = x.new_empty((rows, 32768), dtype=torch.uint16)
+        c1_qk_gm = x.new_empty((2, 32, 64, 128), dtype=torch.bfloat16)
+        call_args.extend(
+            (
+                c1_w_part,
+                c1_iq_out,
+                c1_is_out,
+                c1_iw_out,
+                consumer_context.key.flatten(1),
+                consumer_context.key_scales.flatten(1),
+                consumer_context.table,
+                consumer_context.positions,
+                consumer_context.used,
+                consumer_context.candidates.view(rows, 2048),
+                consumer_context.counts,
+                c1_scores,
+                c1_qk_gm,
+            )
+        )
+    compile_fused_decode_group(group_spec, grid)(*call_args)
     if group_spec.tail_boundary_moe:
         tail_y = MHCOutputs(nres, npre, npost, ncomb, ybf, yfp8, ysf)
         return tail_y, moe_out, res_ping, res_pong, out_res
     next_out = MHCOutputs(out_res, head_mhc.pre, head_mhc.post, head_mhc.comb, next_y, px, px_sf)
     return next_out, npre, res_ping, res_pong
+
+
+def bind_c1_consumer_context(
+    slots: list[tuple[Any, Any, Any, Any, Any] | None],
+    positions: torch.Tensor,
+    head_cu: torch.Tensor | None = None,
+) -> tuple[list[tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None], tuple[Any, ...], C1ConsumerGroupContext, int] | None:
+    """Validate and bind shared C1 consumer cache/weights for inline Track F M1 (32K/256-page fast path)."""
+    consumer_weights: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None] = [None] * len(slots)
+    weight_ids: list[tuple[int, int, int] | None] = [None] * len(slots)
+    c1_ctx: C1ConsumerGroupContext | None = None
+    c1_meta_id: int | None = None
+    for idx, slot in enumerate(slots):
+        if slot is None:
+            continue
+        cache, read, shared, weights, qli_meta = slot
+        tensors = (shared.candidates, shared.candidate_lengths, shared.topk_indices, shared.topk_lengths)
+        if (
+            qli_meta is None
+            or weights is None
+            or any(t is None for t in tensors)
+            or len(cache) < 2
+            or cache[0].ndim < 2
+            or cache[0].stride(0) != cache[1].stride(0)
+            or read.block_table.ndim != 2
+            or read.block_table.shape[1] > 256
+            or (head_cu is not None and read.query_start_loc.data_ptr() != head_cu.data_ptr())
+        ):
+            return None
+        consumer_weights[idx] = weights
+        weight_ids[idx] = (weights[0].data_ptr(), weights[1].data_ptr(), weights[2].data_ptr())
+        if c1_ctx is None:
+            c1_ctx = C1ConsumerGroupContext(
+                key=cache[0],
+                key_scales=cache[1],
+                table=read.block_table,
+                positions=positions[:6],
+                used=read.cache_seq_lens,
+                candidates=shared.candidates[:6],
+                counts=shared.candidate_lengths[:6],
+            )
+            c1_meta_id = id(qli_meta)
+        elif (
+            cache[0].data_ptr() != c1_ctx.key.data_ptr()
+            or cache[1].data_ptr() != c1_ctx.key_scales.data_ptr()
+            or read.block_table.data_ptr() != c1_ctx.table.data_ptr()
+            or shared.candidates.data_ptr() != c1_ctx.candidates.data_ptr()
+        ):
+            return None
+    if c1_ctx is None or c1_meta_id is None:
+        return None
+    return consumer_weights, tuple(weight_ids), c1_ctx, c1_meta_id

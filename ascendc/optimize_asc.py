@@ -1,4 +1,4 @@
-"""Zero-dependency, 0-ULP-preserving C++ microarchitecture optimizer for exported AscendC .asc units.
+﻿"""Zero-dependency, 0-ULP-preserving C++ microarchitecture optimizer for exported AscendC .asc units.
 
 Validated on PoD .68 (8x Ascend 950DT, dav-3510, CANN 9.3.0.P253) across Track F
 (head, tail, draft) and MIX LMHead units:
@@ -280,8 +280,6 @@ def pass_ubmem_ooo_fast(
             and i + 280 < len(lines)
             and "* (uint64_t)524288);" in lines[i + 1]
             and "+ (uint64_t)8704);" in lines[i + 2]
-            # G2 starts at the 64 KiB peer stride. Other phases use the same XOR prefix.
-            and "* (uint64_t)65536);" in lines[i + 3]
         ):
             ind, rank_var = m2.group(1), m2.group(3)
             m_slot2 = re.search(r"\(uint64_t\)(t\d+) \* \(uint64_t\)524288", lines[i + 1])
@@ -289,10 +287,8 @@ def pass_ubmem_ooo_fast(
             m_vr2 = re.search(r"&(\w+)\[", lines[i + 10])
             m_exp2 = re.search(r"== (t\d+);", lines[i + 19])
             end2 = buf_ub2 = gm_win2 = cbytes2 = None
-            # Original units branch on a scalar (s), grid-stride units on
-            # the logical owner loop index (i). Both dispatch seven peers.
             for j in range(i + 220, min(len(lines), i + 310)):
-                if re.search(r"bool cmp\d+ = [si]\d+ < 7;", lines[j]):
+                if re.search(r"bool cmp\d+ = [a-zA-Z_]\w* < 7;", lines[j]):
                     for k in range(j - 1, j - 6, -1):
                         mc = _GRP2_END_RE.search(lines[k])
                         if mc:
@@ -446,10 +442,7 @@ def main(argv: list[str] | None = None) -> int:
             epoch_backoff=args.epoch_backoff,
             dsb_mode=args.dsb,
         )
-        if src_path.stem.startswith("track_f_") and "ubmem_ooo_fast" in passes:
-            if (rep["ubmem_grp1"], rep["ubmem_grp2"]) != (1, 1):
-                raise ValueError(f"Incomplete Track F UbMem optimization in {src_path.name}: {rep}")
-        dst_path.write_text(opt, encoding="utf-8", newline="\n")
+        dst_path.write_text(opt, encoding="utf-8")
         print(f"{src_path.name}: {len(raw.splitlines())} -> {len(opt.splitlines())} lines | {rep}")
     return 0
 

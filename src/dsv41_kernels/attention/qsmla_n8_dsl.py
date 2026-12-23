@@ -50,12 +50,14 @@ from cannbotdsl.ops.matmul import matmul
 from cannbotdsl.ops.memcpy import copy_options, mem_copy
 from cannbotdsl.ops.scalar import vec_store_bypass
 from cannbotdsl.ops.sync import (
+    cube_sync_all,
     cube_sync_block_arrive,
     cube_sync_intra_wait,
     global_sync_all,
     onchip_rewind,
     vec_busy_wait,
     vec_sync_all,
+    vec_sync_block_arrive,
     vec_sync_block_wait,
     vec_sync_intra_arrive,
 )
@@ -1303,7 +1305,11 @@ class MqsmlaN8M16Kernel:
         # Without split rows, skip both. Enabled AIVs reduce their assigned partials.
         if const_expr(self._is_decode):
             if _i64(metadata_gm, FD_USED_VEC_NUM_WORD) != 0:
-                global_sync_all()
+                if is_aiv():
+                    vec_sync_block_arrive(PIPE.MTE3, 12, mode=0)
+                    vec_sync_block_wait(PIPE.S, 12, mode=0)
+                cube_sync_all()
+                vec_sync_all()
                 onchip_rewind(reset_sync_id=False)
                 self.vector._setup_fd_reduce_buffers()
                 # A plan has at most seven FD records. Each one has two physical

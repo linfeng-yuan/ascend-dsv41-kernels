@@ -8,7 +8,7 @@ import triton
 import triton.language as tl
 
 from .._internal.core_grid import TRACK_F_GRID, stream_grid
-from .._internal.sync_contract import STANDALONE_CONSUMER_SCORE_READY
+from .._internal.sync_contract import FLAG_6, FLAG_7, STANDALONE_CONSUMER_SCORE_READY
 from .qsli_decode import _finish_qsli, _publish_qsli_plan, can_decode_qsli
 
 
@@ -261,6 +261,7 @@ def compile_source_consumer(
     body_only=False,
     score_ring_depth=2,
     grid=TRACK_F_GRID,
+    gm_bridge=False,
 ):
     """Keep stock MXFP4 dot and ordered BF16 accumulation. Fuse only candidate selection."""
     import cannbotdsl as d
@@ -281,7 +282,16 @@ def compile_source_consumer(
     )
     from cannbotdsl.lang.vf import vf
     from cannbotdsl.ops import reg
-    from cannbotdsl.ops.sync import PIPE, global_sync_all, vec_pipe_barrier, vec_sync_block_arrive, vec_sync_block_wait
+    from cannbotdsl import is_aic, is_aiv
+    from cannbotdsl.ops.sync import (
+        PIPE,
+        cube_sync_block_arrive,
+        cube_sync_block_wait,
+        global_sync_all,
+        vec_pipe_barrier,
+        vec_sync_block_arrive,
+        vec_sync_block_wait,
+    )
     from cannbotdsl.tensor import tile_slice
 
     if (body_only or prefix_stride is not None) and grid != TRACK_F_GRID:
@@ -368,6 +378,7 @@ def compile_source_consumer(
         scores: Tensor,
         out: Tensor,
         lens: Tensor,
+        qk_gm: Tensor = None,
     ):
         block = d.get_block_idx()
         sub = d.get_subblock_id()
@@ -382,7 +393,11 @@ def compile_source_consumer(
             a = Buffer(MemLoc.L0A, dt.fp4x2_e2m1, make_layout((64, 128)))
             b = RingBuffer(MemLoc.L0B, dt.fp4x2_e2m1, make_layout((128, 128)), depth=score_ring_depth, data_format="nz")
             c = RingBuffer(MemLoc.L0C, dt.float32, make_layout((64, 128)), depth=score_ring_depth)
-            bridge = RingBuffer(MemLoc.UB, dt.bfloat16, make_layout((32, 128)), depth=score_ring_depth)
+            bridge = (
+                Buffer(MemLoc.UB, dt.bfloat16, make_layout((32, 128)))
+                if d.const_expr(gm_bridge)
+                else RingBuffer(MemLoc.UB, dt.bfloat16, make_layout((32, 128)), depth=score_ring_depth)
+            )
             head = Buffer(MemLoc.UB, dt.float32, make_layout((1, 32)))
             weights = Buffer(MemLoc.UB, dt.bfloat16, make_layout((1, 32)))
             result = RingBuffer(MemLoc.UB, dt.uint16, make_layout((1, 128)), depth=score_ring_depth)
@@ -429,10 +444,28 @@ def compile_source_consumer(
                     acc = c.next_write()
                     d.matmul(acc, a, b.next_read(), init=True, mx_mode=True)
                     y = c.next_read()
-                    dest = bridge.next_write()
-                    mem_copy(dest, tile_slice(y, (32, 128), (0, 0)), options=copy_options(dst_subblock=0))
-                    mem_copy(dest, tile_slice(y, (32, 128), (1, 0)), options=copy_options(dst_subblock=1))
-                    qk = bridge.next_read()
+                    if d.const_expr(gm_bridge):
+                        step_idx = (nt - part) // ntiles
+                        gm_slot = step_idx & 1
+                        if is_aic():
+                            if step_idx >= 2:
+                                cube_sync_block_wait(PIPE.S, FLAG_7, mode=2)
+                            mem_copy(qk_gm[gm_slot : gm_slot + 1, block : block + 1, 0:64, 0:128].reshape(64, 128), y)
+                            cube_sync_block_arrive(PIPE.FIXPIPE, FLAG_6, mode=2)
+                        if is_aiv():
+                            vec_sync_block_wait(PIPE.S, FLAG_6, mode=2)
+                            if sub == 0:
+                                mem_copy(bridge, qk_gm[gm_slot : gm_slot + 1, block : block + 1, 0:32, 0:128].reshape(32, 128))
+                            else:
+                                mem_copy(bridge, qk_gm[gm_slot : gm_slot + 1, block : block + 1, 32:64, 0:128].reshape(32, 128))
+                            vec_pipe_barrier(PIPE.MTE2)
+                            vec_sync_block_arrive(PIPE.MTE2, FLAG_7, mode=2)
+                        qk = bridge
+                    else:
+                        dest = bridge.next_write()
+                        mem_copy(dest, tile_slice(y, (32, 128), (0, 0)), options=copy_options(dst_subblock=0))
+                        mem_copy(dest, tile_slice(y, (32, 128), (1, 0)), options=copy_options(dst_subblock=1))
+                        qk = bridge.next_read()
                     value = result.next_write()
                     with vf(mode="simd"):
                         m = reg.full_mask(elem_bits=16)
@@ -452,6 +485,14 @@ def compile_source_consumer(
                     val = result.next_read()
                     if r >= group * 2:
                         mem_copy(scores[r : r + 1, nt * 128 : nt * 128 + 128], val)
+                if d.const_expr(gm_bridge):
+                    if is_aic():
+                        n_tiles_tot = (size + 127) // 128
+                        if part < n_tiles_tot:
+                            n_iters = (n_tiles_tot - 1 - part) // ntiles + 1
+                            drain_n = min(dt.int32(2), n_iters)
+                            for _ in d.range(drain_n):
+                                cube_sync_block_wait(PIPE.S, FLAG_7, mode=2)
             # Only AIV MTE3 produces the score workspace. All 64 AIVs join,
             # including idle tiles. Its only readers are AIV MTE2 transfers.
             vec_sync_block_arrive(PIPE.MTE3, STANDALONE_CONSUMER_SCORE_READY, mode=0)
@@ -539,24 +580,50 @@ def compile_source_consumer(
                             )
                         reg.vmem_bar("vst_vld")
                 _rank(keys, ub_len, tmp)
+                data1d = from_tensor(data, dt.uint16, make_layout((32768,)))
+                if d.const_expr(ratio == 2):
+                    bound16 = dt.uint16(max(dt.int32(0), min(seen, limit)))
                 with vf(mode="simd"):
                     m16 = reg.full_mask(elem_bits=16)
+                    fm = reg.full_mask()
                     for tile in range(extent // 128):
                         reg.vstore(data, tile * 128, reg.vdups(0, dt.uint16, mask=m16), m16)
                     for i in range(4):
                         reg.vstore(sorted16, i * 128, reg.vdups(65535, dt.uint16, mask=m16), m16)
                     reg.vmem_bar("vst_vld")
-                with vf(mode="simt", thread=512):
-                    tid = dt.int32(d.simt.thread_idx()[0])
-                    ix = dt.int32(tmp[tid])
+                    ones16 = reg.vdups(1, dt.uint16, mask=m16)
                     if d.const_expr(ratio == 2):
-                        if ix < seen and ix < limit:
-                            data[0, ix] = dt.uint16(1)
+                        for j in range(4):
+                            ix16 = reg.vload(tmp, j * 128)
+                            reg.vscatter(data1d, ones16, ix16, mask=reg.vlts(ix16, bound16, mask=m16))
                     else:
-                        token = ids[0, ix // 8] * 8 + ix % 8
-                        if ix < count * 8 and token >= 0 and token < limit:
-                            data[0, token] = dt.uint16(1)
-                with vf(mode="simd"):
+                        for i in range(8):
+                            ix = reg.vreinterpret_lanes(
+                                reg.vload_unpack(tmp, i * 64, unpack_mode=reg.UnpackMode.B16_TO_B32), dt.int32
+                            )
+                            blk = reg.vshr(reg.vreinterpret_lanes(ix, dt.uint32), 3, mask=fm)
+                            rem = reg.vbitwise_and(ix, reg.vdups(7, dt.int32, mask=fm), mask=fm)
+                            blk_c = reg.vbitwise_and(blk, reg.vdups(2047, dt.uint32, mask=fm), mask=fm)
+                            bid = reg.vgather(ids, blk_c, mask=fm)
+                            tok = reg.vadd(reg.vshl(bid, 3, mask=fm), rem, mask=fm)
+                            m_ix = reg.vlts(ix, count * 8, mask=fm)
+                            m_lo = reg.vges(tok, dt.int32(0), mask=fm)
+                            m_hi = reg.vlts(tok, limit, mask=fm)
+                            tok_m = reg.vselect(tok, reg.vdups(65535, dt.int32, mask=fm), cond_mask=m_ix)
+                            tok_m = reg.vselect(tok_m, reg.vdups(65535, dt.int32, mask=fm), cond_mask=m_lo)
+                            tok_m = reg.vselect(tok_m, reg.vdups(65535, dt.int32, mask=fm), cond_mask=m_hi)
+                            reg.vstore_pack(
+                                tmp,
+                                i * 64,
+                                reg.vreinterpret_lanes(tok_m, dt.uint16),
+                                fm,
+                                pack_mode=reg.PackMode.B32_TO_B16,
+                            )
+                        reg.vmem_bar("vst_vld")
+                        for j in range(4):
+                            tok16 = reg.vload(tmp, j * 128)
+                            reg.vscatter(data1d, ones16, tok16, mask=reg.vlts(tok16, dt.uint16(32768), mask=m16))
+                    reg.vmem_bar("vst_vld")
                     fm = reg.full_mask()
                     m16 = reg.full_mask(elem_bits=16)
                     u = reg.vsqueeze_and_storeunalign_init(sorted16)

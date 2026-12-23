@@ -31,6 +31,7 @@ def build_fp4_moe_body(
     bf16_ep: bool = True,
     draft: bool = False,
     routed_only: bool = False,
+    prefill: bool = False,
     grid: CoreGrid = TRACK_F_GRID,
 ):
     """Return the native expert body for fixed TP8 geometry."""
@@ -522,9 +523,11 @@ def build_fp4_moe_body(
                     e4 = reg.vsub(e4, c_2, mask=m32)
 
     @jit
-    def decompose_x_bf(x_bf, x_fp4_gm, sx_fp4_gm, aiv_base: Constexpr[int] = 0):
+    def decompose_x_bf(x_bf, x_fp4_gm, sx_fp4_gm, aiv_base: Constexpr[int] = 0, stripe=None):
         # 30-AIV single-vf 1024-BF16 decomposition (1 fused vf instead of 8 -> -0.82 us/L, 100% L0 bit-exact!)
         aiv_raw = dt.int64(get_block_idx()) * 2 + dt.int64(get_subblock_id())
+        if d.const_expr(prefill):
+            aiv_raw = stripe
         if aiv_raw >= aiv_base and aiv_raw < aiv_base + t_dim * 5:
             aiv = aiv_raw - aiv_base
             tok = aiv // 5
@@ -2326,6 +2329,8 @@ def build_fp4_moe_body(
             n1_full_ep=n1_full,
         )
 
+    if prefill:
+        return decompose_x_bf, _eval_swiglu_vec, _decomp_288_batched_fixed
     return fp4_moe_body
 
 

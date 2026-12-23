@@ -5,7 +5,9 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from .adapters import bind_c1_consumer_context as bind_c1_consumer_context
     from .adapters import bind_w4a_inputs as bind_w4a_inputs
+    from .adapters import C1ConsumerGroupContext as C1ConsumerGroupContext
     from .adapters import build_fused_group_descriptor as build_fused_group_descriptor
     from .adapters import engram_gate_hc as engram_gate_hc
     from .adapters import initial_hc_pre_norm as initial_hc_pre_norm
@@ -75,6 +77,8 @@ _EXPORTS = {
     "validate_mhc_tensors": "adapters",
     "prepare_fused_layer_launch": "adapters",
     "launch_fused_layer": "adapters",
+    "C1ConsumerGroupContext": "adapters",
+    "bind_c1_consumer_context": "adapters",
     "build_fused_group_descriptor": "adapters",
     "launch_fused_decode_group": "adapters",
 }

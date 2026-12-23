@@ -106,12 +106,22 @@ def pack_qb_32aic_1d_nz(
 
 
 def compile_qkv_prelude(
-    rows: int, x_sf_stride: int, emit_bf16: bool, scale_alg: int = 1, *, indexed=False, body_only=False
+    rows: int,
+    x_sf_stride: int,
+    emit_bf16: bool,
+    scale_alg: int = 1,
+    *,
+    indexed=False,
+    body_only=False,
+    preloaded_qkv_chunks: int = 0,
+    dynamic_index: bool = False,
 ):
     if rows not in SUPPORTED_ROWS:
         raise ValueError(f"Unsupported rows={rows}")
     if x_sf_stride not in SUPPORTED_SF_STRIDES:
         raise ValueError(f"Unsupported x_sf_stride={x_sf_stride}")
+    if preloaded_qkv_chunks not in (0, 4, 5):
+        raise ValueError(f"Unsupported preloaded_qkv_chunks={preloaded_qkv_chunks}")
 
     @d.jit
     def _e2m1(value, inv, m):
@@ -163,6 +173,7 @@ def compile_qkv_prelude(
         iq_out=None,
         is_out=None,
         iw_out=None,
+        do_index=None,
     ):
         core = dt.int64(get_block_idx())
         sub = get_subblock_id()
@@ -172,62 +183,135 @@ def compile_qkv_prelude(
         if is_aic():
             nt = core // 2
             sp = core % 2
-            a1 = Buffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((16, 2560)))
-            sa1 = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((80, 16))).permute(1, 0)
-            b1 = RingBuffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((112, 512)), depth=5)
-            sb1 = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((80, 112)))
-            aa1 = RingBuffer(MemLoc.L0A, dt.float8_e4m3fn, make_layout((16, 256)), depth=2)
-            bb1 = RingBuffer(MemLoc.L0B, dt.float8_e4m3fn, make_layout((112, 256)), depth=2)
-            acc1 = Buffer(MemLoc.L0C, dt.float32, make_layout((16, 112)))
-            mem_copy(a1[:rows, None], tile_slice(x_fp8, (rows, 2560), (0, sp)))
-            x_sf_view = (
-                from_tensor(
-                    x_sf,
-                    dt.float8_e8m0,
-                    make_layout((40, x_sf_stride, 2)),
-                    offset=sp * 40 * x_sf_stride * 2,
-                    data_format="nd",
+            if d.const_expr(preloaded_qkv_chunks > 0):
+                b1_pre = Buffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((preloaded_qkv_chunks, 112, 512)))
+                sb1 = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((80, 112)))
+                a1 = Buffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((16, 2560)))
+                sa1 = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((80, 16))).permute(1, 0)
+                aa1 = RingBuffer(MemLoc.L0A, dt.float8_e4m3fn, make_layout((16, 256)), depth=2)
+                bb1 = RingBuffer(MemLoc.L0B, dt.float8_e4m3fn, make_layout((112, 256)), depth=2)
+                acc1 = Buffer(MemLoc.L0C, dt.float32, make_layout((16, 112)))
+                if d.const_expr(preloaded_qkv_chunks < 5):
+                    b1_tail = RingBuffer(
+                        MemLoc.L1, dt.float8_e4m3fn, make_layout((112, 512)), depth=5 - preloaded_qkv_chunks
+                    )
+                    for kc_t in d.range(preloaded_qkv_chunks, 5, unroll=5 - preloaded_qkv_chunks):
+                        src_t = from_tensor(
+                            w_qkv_nz, dt.uint8, make_layout((112 * 512,)), offset=(core * 5 + kc_t) * 112 * 512
+                        )
+                        mem_copy(
+                            from_tensor(b1_tail.next_write(), dt.uint8, make_layout((112 * 512,)), data_format="nd"),
+                            src_t,
+                            options=copy_options(l2_cache_ctl=4),
+                        )
+                mem_copy(a1[:rows, None], tile_slice(x_fp8, (rows, 2560), (0, sp)))
+                x_sf_view = (
+                    from_tensor(
+                        x_sf,
+                        dt.float8_e8m0,
+                        make_layout((40, x_sf_stride, 2)),
+                        offset=sp * 40 * x_sf_stride * 2,
+                        data_format="nd",
+                    )
+                    .permute(0, 2, 1)
+                    .flatten(0, 1)
                 )
-                .permute(0, 2, 1)
-                .flatten(0, 1)
-            )
-            mem_copy(sa1.permute(1, 0)[None, :rows], x_sf_view[None, :rows])
-            mem_copy(
-                sb1.permute(1, 0),
-                from_tensor(
-                    ws_qkv_32.view(dtype=dt.float8_e8m0),
-                    dt.float8_e8m0,
-                    make_layout((112, 80)),
-                    offset=core * 112 * 80,
-                    data_format="nd",
-                ),
-                options=copy_options(l2_cache_ctl=4),
-            )
-            y1 = from_tensor(acc1, dt.float32, make_layout((16, 112)))
-            for kc in d.range(5, unroll=5):
-                src_1d = from_tensor(w_qkv_nz, dt.uint8, make_layout((112 * 512,)), offset=(core * 5 + kc) * 112 * 512)
+                mem_copy(sa1.permute(1, 0)[None, :rows], x_sf_view[None, :rows])
+                y1 = from_tensor(acc1, dt.float32, make_layout((16, 112)))
+                for kc in d.range(preloaded_qkv_chunks, unroll=preloaded_qkv_chunks):
+                    w_rd = from_tensor(b1_pre, dt.float8_e4m3fn, make_layout((112, 512)), offset=kc * 112 * 512)
+                    for s in d.range(2, unroll=2):
+                        step = kc * 2 + s
+                        left, right = aa1.next_write(), bb1.next_write()
+                        mem_copy(
+                            left,
+                            tile_slice(a1, (16, 256), (0, step)),
+                            options=copy_options(mx_scale=tile_slice(sa1, (16, 8), (0, step))),
+                        )
+                        mem_copy(
+                            right,
+                            tile_slice(w_rd, (112, 256), (0, s)),
+                            options=copy_options(mx_scale=tile_slice(sb1, (8, 112), (step, 0))),
+                        )
+                        y1 = matmul(
+                            y1, left, right, init=(step == 0), mx_mode=True, unit_flag=dt.int32(3 if step == 9 else 2)
+                        )
+                if d.const_expr(preloaded_qkv_chunks < 5):
+                    for kc in d.range(preloaded_qkv_chunks, 5, unroll=5 - preloaded_qkv_chunks):
+                        w_rd = b1_tail.next_read()
+                        for s in d.range(2, unroll=2):
+                            step = kc * 2 + s
+                            left, right = aa1.next_write(), bb1.next_write()
+                            mem_copy(
+                                left,
+                                tile_slice(a1, (16, 256), (0, step)),
+                                options=copy_options(mx_scale=tile_slice(sa1, (16, 8), (0, step))),
+                            )
+                            mem_copy(
+                                right,
+                                tile_slice(w_rd, (112, 256), (0, s)),
+                                options=copy_options(mx_scale=tile_slice(sb1, (8, 112), (step, 0))),
+                            )
+                            y1 = matmul(
+                                y1, left, right, init=(step == 0), mx_mode=True, unit_flag=dt.int32(3 if step == 9 else 2)
+                            )
+            else:
+                a1 = Buffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((16, 2560)))
+                sa1 = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((80, 16))).permute(1, 0)
+                b1 = RingBuffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((112, 512)), depth=5)
+                sb1 = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((80, 112)))
+                aa1 = RingBuffer(MemLoc.L0A, dt.float8_e4m3fn, make_layout((16, 256)), depth=2)
+                bb1 = RingBuffer(MemLoc.L0B, dt.float8_e4m3fn, make_layout((112, 256)), depth=2)
+                acc1 = Buffer(MemLoc.L0C, dt.float32, make_layout((16, 112)))
+                mem_copy(a1[:rows, None], tile_slice(x_fp8, (rows, 2560), (0, sp)))
+                x_sf_view = (
+                    from_tensor(
+                        x_sf,
+                        dt.float8_e8m0,
+                        make_layout((40, x_sf_stride, 2)),
+                        offset=sp * 40 * x_sf_stride * 2,
+                        data_format="nd",
+                    )
+                    .permute(0, 2, 1)
+                    .flatten(0, 1)
+                )
+                mem_copy(sa1.permute(1, 0)[None, :rows], x_sf_view[None, :rows])
                 mem_copy(
-                    from_tensor(b1.next_write(), dt.uint8, make_layout((112 * 512,)), data_format="nd"),
-                    src_1d,
+                    sb1.permute(1, 0),
+                    from_tensor(
+                        ws_qkv_32.view(dtype=dt.float8_e8m0),
+                        dt.float8_e8m0,
+                        make_layout((112, 80)),
+                        offset=core * 112 * 80,
+                        data_format="nd",
+                    ),
                     options=copy_options(l2_cache_ctl=4),
                 )
-                w_rd = b1.next_read()
-                for s in d.range(2, unroll=2):
-                    step = kc * 2 + s
-                    left, right = aa1.next_write(), bb1.next_write()
+                y1 = from_tensor(acc1, dt.float32, make_layout((16, 112)))
+                for kc in d.range(5, unroll=5):
+                    src_1d = from_tensor(w_qkv_nz, dt.uint8, make_layout((112 * 512,)), offset=(core * 5 + kc) * 112 * 512)
                     mem_copy(
-                        left,
-                        tile_slice(a1, (16, 256), (0, step)),
-                        options=copy_options(mx_scale=tile_slice(sa1, (16, 8), (0, step))),
+                        from_tensor(b1.next_write(), dt.uint8, make_layout((112 * 512,)), data_format="nd"),
+                        src_1d,
+                        options=copy_options(l2_cache_ctl=4),
                     )
-                    mem_copy(
-                        right,
-                        tile_slice(w_rd, (112, 256), (0, s)),
-                        options=copy_options(mx_scale=tile_slice(sb1, (8, 112), (step, 0))),
-                    )
-                    y1 = matmul(
-                        y1, left, right, init=(step == 0), mx_mode=True, unit_flag=dt.int32(3 if step == 9 else 2)
-                    )
+                    w_rd = b1.next_read()
+                    for s in d.range(2, unroll=2):
+                        step = kc * 2 + s
+                        left, right = aa1.next_write(), bb1.next_write()
+                        mem_copy(
+                            left,
+                            tile_slice(a1, (16, 256), (0, step)),
+                            options=copy_options(mx_scale=tile_slice(sa1, (16, 8), (0, step))),
+                        )
+                        mem_copy(
+                            right,
+                            tile_slice(w_rd, (112, 256), (0, s)),
+                            options=copy_options(mx_scale=tile_slice(sb1, (8, 112), (step, 0))),
+                        )
+                        y1 = matmul(
+                            y1, left, right, init=(step == 0), mx_mode=True, unit_flag=dt.int32(3 if step == 9 else 2)
+                        )
             mem_copy(
                 from_tensor(
                     comb_scr,
@@ -241,30 +325,34 @@ def compile_qkv_prelude(
             )
             if d.const_expr(indexed):
                 # Publish all split-K outputs at the same FIXPIPE rendezvous.
-                wk = core // 2
-                wn = core % 2
                 aw = Buffer(MemLoc.L1, dt.bfloat16, make_layout((16, 320)))
                 bw = Buffer(MemLoc.L1, dt.bfloat16, make_layout((16, 320)))
                 ax = Buffer(MemLoc.L0A, dt.bfloat16, make_layout((16, 160)))
                 bx = Buffer(MemLoc.L0B, dt.bfloat16, make_layout((16, 160)))
                 accw = Buffer(MemLoc.L0C, dt.float32, make_layout((16, 16)))
-                mem_copy(aw[:rows, None], tile_slice(h_bf16, (rows, 320), (0, wk)))
-                mem_copy(bw, tile_slice(iw_nz, (16, 320), (wn, wk)), options=copy_options(l2_cache_ctl=4))
-                yw = from_tensor(accw, dt.float32, make_layout((16, 16)))
-                for kw in d.range(2, unroll=2):
-                    mem_copy(ax, tile_slice(aw, (16, 160), (0, kw)))
-                    mem_copy(bx, tile_slice(bw, (16, 160), (0, kw)))
-                    yw = matmul(yw, ax, bx, init=(kw == 0), unit_flag=dt.int32(3 if kw == 1 else 2))
-                mem_copy(
-                    w_part[wk * rows : (wk + 1) * rows, wn * 16 : wn * 16 + 16],
-                    yw[:rows, None],
-                    options=copy_options(unit_flag=3),
-                )
+                if (not d.const_expr(dynamic_index)) or (do_index != 0):
+                    wk = core // 2
+                    wn = core % 2
+                    mem_copy(aw[:rows, None], tile_slice(h_bf16, (rows, 320), (0, wk)))
+                    mem_copy(bw, tile_slice(iw_nz, (16, 320), (wn, wk)), options=copy_options(l2_cache_ctl=4))
+                    yw = from_tensor(accw, dt.float32, make_layout((16, 16)))
+                    for kw in d.range(2, unroll=2):
+                        mem_copy(ax, tile_slice(aw, (16, 160), (0, kw)))
+                        mem_copy(bx, tile_slice(bw, (16, 160), (0, kw)))
+                        yw = matmul(yw, ax, bx, init=(kw == 0), unit_flag=dt.int32(3 if kw == 1 else 2))
+                    mem_copy(
+                        w_part[wk * rows : (wk + 1) * rows, wn * 16 : wn * 16 + 16],
+                        yw[:rows, None],
+                        options=copy_options(unit_flag=3),
+                    )
         sync_s1.arrive(PIPE.FIXPIPE)
         cube_pipe_barrier(PIPE.ALL)
         onchip_rewind()
-        if d.const_expr(indexed):
-            bridge_i = RingBuffer(MemLoc.UB, dt.bfloat16, make_layout((16, 128)), depth=1)
+        bridge_i = (
+            RingBuffer(MemLoc.UB, dt.bfloat16, make_layout((16, 128)), depth=1)
+            if d.const_expr(indexed and not dynamic_index)
+            else None
+        )
 
         bridge2 = RingBuffer(MemLoc.UB, dt.bfloat16, make_layout((16, 128)), depth=1)
 
@@ -276,23 +364,39 @@ def compile_qkv_prelude(
             aa2 = RingBuffer(MemLoc.L0A, dt.float8_e4m3fn, make_layout((16, 256)), depth=2)
             bb2 = RingBuffer(MemLoc.L0B, dt.float8_e4m3fn, make_layout((128, 256)), depth=2)
             acc2 = Buffer(MemLoc.L0C, dt.float32, make_layout((16, 128)))
+            acci = None
 
             if d.const_expr(indexed):
                 # Head-local NZ. The scale tensor has one byte per 32 K elements.
                 bi = Buffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((128, Q_A_WIDTH)))
                 sbi = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((40, 128)))
                 acci = Buffer(MemLoc.L0C, dt.float32, make_layout((16, 128)))
-                ib = from_tensor(iq_nz, dt.uint8, make_layout((128 * Q_A_WIDTH,)), offset=core * 128 * Q_A_WIDTH)
-                mem_copy(
-                    from_tensor(bi, dt.uint8, make_layout((128 * Q_A_WIDTH,)), data_format="nd"),
-                    ib,
-                    options=copy_options(l2_cache_ctl=4),
-                )
-                mem_copy(
-                    sbi.permute(1, 0),
-                    tile_slice(iq_sf.view(dtype=dt.float8_e8m0), (128, 40), (core, 0)),
-                    options=copy_options(l2_cache_ctl=4),
-                )
+                if d.const_expr(dynamic_index):
+                    # Unconditional Q_B prefetch BEFORE sync_qnorm.wait so b2/sb2 has a single
+                    # unconditional MTE2 producer (no conditional buf_id lock mismatch).
+                    src_qb = from_tensor(w_qb_nz, dt.uint8, make_layout((128 * Q_A_WIDTH,)), offset=core * 128 * Q_A_WIDTH)
+                    mem_copy(
+                        from_tensor(b2, dt.uint8, make_layout((128 * Q_A_WIDTH,)), data_format="nd"),
+                        src_qb,
+                        options=copy_options(l2_cache_ctl=4),
+                    )
+                    mem_copy(
+                        sb2.permute(1, 0),
+                        tile_slice(ws_qb.view(dtype=dt.float8_e8m0), (128, 40), (core, 0)),
+                        options=copy_options(l2_cache_ctl=4),
+                    )
+                else:
+                    ib = from_tensor(iq_nz, dt.uint8, make_layout((128 * Q_A_WIDTH,)), offset=core * 128 * Q_A_WIDTH)
+                    mem_copy(
+                        from_tensor(bi, dt.uint8, make_layout((128 * Q_A_WIDTH,)), data_format="nd"),
+                        ib,
+                        options=copy_options(l2_cache_ctl=4),
+                    )
+                    mem_copy(
+                        sbi.permute(1, 0),
+                        tile_slice(iq_sf.view(dtype=dt.float8_e8m0), (128, 40), (core, 0)),
+                        options=copy_options(l2_cache_ctl=4),
+                    )
 
             if d.const_expr(not indexed):
                 src_qb = from_tensor(w_qb_nz, dt.uint8, make_layout((128 * Q_A_WIDTH,)), offset=core * 128 * Q_A_WIDTH)
@@ -315,35 +419,51 @@ def compile_qkv_prelude(
             )
 
             if d.const_expr(indexed):
-                src_qb = from_tensor(w_qb_nz, dt.uint8, make_layout((128 * Q_A_WIDTH,)), offset=core * 128 * Q_A_WIDTH)
-                mem_copy(
-                    from_tensor(b2, dt.uint8, make_layout((128 * Q_A_WIDTH,)), data_format="nd"),
-                    src_qb,
-                    options=copy_options(l2_cache_ctl=4),
-                )
-                mem_copy(
-                    sb2.permute(1, 0),
-                    tile_slice(ws_qb.view(dtype=dt.float8_e8m0), (128, 40), (core, 0)),
-                    options=copy_options(l2_cache_ctl=4),
-                )
-
-            if d.const_expr(indexed):
-                # The two Q-B projections share a single Q and scale read into L1.
-                yi = from_tensor(acci, dt.float32, make_layout((16, 128)))
-                for kb in d.range(5, unroll=5):
-                    ai, wi = aa2.next_write(), bb2.next_write()
-                    mem_copy(
-                        ai,
-                        tile_slice(a2, (16, 256), (0, kb)),
-                        options=copy_options(mx_scale=tile_slice(sa2, (16, 8), (0, kb))),
-                    )
-                    mem_copy(
-                        wi,
-                        tile_slice(bi, (128, 256), (0, kb)),
-                        options=copy_options(mx_scale=tile_slice(sbi, (8, 128), (kb, 0))),
-                    )
-                    yi = matmul(yi, ai, wi, init=(kb == 0), mx_mode=True, unit_flag=dt.int32(3 if kb == 4 else 2))
-                mem_copy(bridge_i.next_write(), yi, options=copy_options(unit_flag=3))
+                if (not d.const_expr(dynamic_index)) or (do_index != 0):
+                    if d.const_expr(dynamic_index):
+                        ib = from_tensor(iq_nz, dt.uint8, make_layout((128 * Q_A_WIDTH,)), offset=core * 128 * Q_A_WIDTH)
+                        mem_copy(
+                            from_tensor(bi, dt.uint8, make_layout((128 * Q_A_WIDTH,)), data_format="nd"),
+                            ib,
+                            options=copy_options(l2_cache_ctl=4),
+                        )
+                        mem_copy(
+                            sbi.permute(1, 0),
+                            tile_slice(iq_sf.view(dtype=dt.float8_e8m0), (128, 40), (core, 0)),
+                            options=copy_options(l2_cache_ctl=4),
+                        )
+                    else:
+                        src_qb = from_tensor(w_qb_nz, dt.uint8, make_layout((128 * Q_A_WIDTH,)), offset=core * 128 * Q_A_WIDTH)
+                        mem_copy(
+                            from_tensor(b2, dt.uint8, make_layout((128 * Q_A_WIDTH,)), data_format="nd"),
+                            src_qb,
+                            options=copy_options(l2_cache_ctl=4),
+                        )
+                        mem_copy(
+                            sb2.permute(1, 0),
+                            tile_slice(ws_qb.view(dtype=dt.float8_e8m0), (128, 40), (core, 0)),
+                            options=copy_options(l2_cache_ctl=4),
+                        )
+                    # The two Q-B projections share a single Q and scale read into L1.
+                    yi = from_tensor(acci, dt.float32, make_layout((16, 128)))
+                    for kb in d.range(5, unroll=5):
+                        ai, wi = aa2.next_write(), bb2.next_write()
+                        mem_copy(
+                            ai,
+                            tile_slice(a2, (16, 256), (0, kb)),
+                            options=copy_options(mx_scale=tile_slice(sa2, (16, 8), (0, kb))),
+                        )
+                        mem_copy(
+                            wi,
+                            tile_slice(bi, (128, 256), (0, kb)),
+                            options=copy_options(mx_scale=tile_slice(sbi, (8, 128), (kb, 0))),
+                        )
+                        if d.const_expr(dynamic_index):
+                            yi = matmul(yi, ai, wi, init=(kb == 0), mx_mode=True)
+                        else:
+                            yi = matmul(yi, ai, wi, init=(kb == 0), mx_mode=True, unit_flag=dt.int32(3 if kb == 4 else 2))
+                    if d.const_expr(not dynamic_index):
+                        mem_copy(bridge_i.next_write(), yi, options=copy_options(unit_flag=3))
 
             y2 = from_tensor(acc2, dt.float32, make_layout((16, 128)))
             for s in d.range(5, unroll=5):
@@ -359,7 +479,14 @@ def compile_qkv_prelude(
                     options=copy_options(mx_scale=tile_slice(sb2, (8, 128), (s, 0))),
                 )
                 y2 = matmul(y2, left, right, init=(s == 0), mx_mode=True, unit_flag=dt.int32(3 if s == 4 else 2))
-            if d.const_expr(indexed):
+            if d.const_expr(indexed and dynamic_index):
+                dest_shared = bridge2.next_write()
+                if do_index != 0:
+                    mem_copy(dest_shared, from_tensor(acci, dt.float32, make_layout((16, 128))), options=copy_options(dst_subblock=0))
+                    mem_copy(dest_shared, y2, options=copy_options(unit_flag=3, dst_subblock=1))
+                else:
+                    mem_copy(dest_shared, y2, options=copy_options(unit_flag=3, dst_subblock=1))
+            elif d.const_expr(indexed):
                 # AIV0 handles Indexer MXFP4 while AIV1 rotates and writes the main Q.
                 mem_copy(bridge2.next_write(), y2, options=copy_options(unit_flag=3, dst_subblock=1))
             else:
@@ -372,9 +499,14 @@ def compile_qkv_prelude(
             c_ub = Buffer(MemLoc.UB, dt.float32, make_layout((rows * 64,)))
             s_ub = Buffer(MemLoc.UB, dt.float32, make_layout((rows * 64,)))
             if d.const_expr(indexed):
-                if sub == 0 or core % 4 == 3:
-                    mem_copy(c_ub, cos.reshape(rows * 64))
-                    mem_copy(s_ub, sin.reshape(rows * 64))
+                if d.const_expr(dynamic_index):
+                    if (sub == 0 and do_index != 0) or (sub == 1 and core % 4 == 3):
+                        mem_copy(c_ub, cos.reshape(rows * 64))
+                        mem_copy(s_ub, sin.reshape(rows * 64))
+                else:
+                    if sub == 0 or core % 4 == 3:
+                        mem_copy(c_ub, cos.reshape(rows * 64))
+                        mem_copy(s_ub, sin.reshape(rows * 64))
             elif sub == 0 and core % 4 == 3:
                 mem_copy(c_ub, cos.reshape(rows * 64))
                 mem_copy(s_ub, sin.reshape(rows * 64))
@@ -755,7 +887,7 @@ def compile_qkv_prelude(
                     vec_pipe_barrier(PIPE.MTE3)
 
             if d.const_expr(indexed):
-                if sub == 1 and core >= 8 and core < 11:
+                if ((not d.const_expr(dynamic_index)) or (do_index != 0)) and sub == 1 and core >= 8 and core < 11:
                     # Two consecutive rows occupy one FP32 vector.
                     band = core - 8
                     parts = Buffer(MemLoc.UB, dt.float32, make_layout((16, 64)))
@@ -780,109 +912,215 @@ def compile_qkv_prelude(
                     vec_pipe_barrier(PIPE.ALL)
                     mem_copy(iw_out[band * 2 : band * 2 + 2, 0:32].reshape(64), sum_pair)
 
-            if d.const_expr(indexed):
-                projected = bridge_i.next_read()
+            if d.const_expr(indexed and dynamic_index):
+                t2_dyn = bridge2.next_read()
                 if sub == 0:
-                    ix = Buffer(MemLoc.UB, dt.uint8, make_layout((rows, 64)))
-                    scale_ub = Buffer(MemLoc.UB, dt.uint8, make_layout((256,)))
-                    packed_ub = Buffer(MemLoc.UB, dt.uint8, make_layout((256,)))
-                    with vf(mode="simd"):
-                        fm = reg.full_mask()
-                        m16 = reg.create_mask("all", elem_bits=16)
-                        m8 = reg.create_mask("all", elem_bits=8)
-                        vl8 = reg.create_mask("vl8", elem_bits=16)
-                        lane = reg.varange(dt.int32(0), dt.int32)
-                        pair_idx = reg.vreinterpret(
-                            reg.vbitwise_xor(lane, reg.vdups(1, dt.int32, mask=fm), mask=fm), dt.uint32
-                        )
-                        parity = reg.vbitwise_and(lane, reg.vdups(1, dt.int32, mask=fm), mask=fm)
-                        sign = reg.vselect(
-                            reg.vdups(1.0, dt.float32, mask=fm),
-                            reg.vdups(-1.0, dt.float32, mask=fm),
-                            cond_mask=reg.vne(parity, reg.vdups(0, dt.int32, mask=fm), mask=fm),
-                        )
-                        for t in d.range(rows, unroll=rows):
-                            tail = t * 128 + 64
-                            raw = reg.vload_unpack(projected, tail, unpack_mode=reg.UnpackMode.B16_TO_B32)
-                            fp = reg.vcast(raw, dt.float32, mask=fm)
-                            pair = reg.vreinterpret(
-                                reg.vgather_reg(reg.vreinterpret(fp, dt.int32), pair_idx), dt.float32
+                    if do_index != 0:
+                        ix = Buffer(MemLoc.UB, dt.uint8, make_layout((rows, 64)))
+                        scale_ub = Buffer(MemLoc.UB, dt.uint8, make_layout((256,)))
+                        packed_ub = Buffer(MemLoc.UB, dt.uint8, make_layout((256,)))
+                        with vf(mode="simd"):
+                            fm = reg.full_mask()
+                            m16 = reg.create_mask("all", elem_bits=16)
+                            m8 = reg.create_mask("all", elem_bits=8)
+                            vl8 = reg.create_mask("vl8", elem_bits=16)
+                            lane = reg.varange(dt.int32(0), dt.int32)
+                            pair_idx = reg.vreinterpret(
+                                reg.vbitwise_xor(lane, reg.vdups(1, dt.int32, mask=fm), mask=fm), dt.uint32
                             )
-                            rot = reg.vmul(pair, sign, mask=fm)
-                            out = reg.vmadd(
-                                rot, reg.vload(s_ub, t * 64), reg.vmul(fp, reg.vload(c_ub, t * 64), mask=fm), mask=fm
+                            parity = reg.vbitwise_and(lane, reg.vdups(1, dt.int32, mask=fm), mask=fm)
+                            sign = reg.vselect(
+                                reg.vdups(1.0, dt.float32, mask=fm),
+                                reg.vdups(-1.0, dt.float32, mask=fm),
+                                cond_mask=reg.vne(parity, reg.vdups(0, dt.int32, mask=fm), mask=fm),
                             )
-                            bf = reg.vcast(out, dt.bfloat16, mask=fm, rounding=RoundingMode.RN)
-                            reg.vstore_pack(projected, tail, bf, fm, pack_mode=reg.PackMode.B32_TO_B16)
-                        reg.vmem_bar(mode="vst_vld")
-                        mask_abs = reg.vdups(0x7FFF, dt.uint16, mask=m16)
-                        for j in d.range_constexpr(3):
-                            even, odd = reg.vload_deinterleave(projected, j * 256)
-                            a0 = reg.vbitwise_and(reg.vreinterpret(even, dt.uint16), mask_abs, mask=m16)
-                            a1 = reg.vbitwise_and(reg.vreinterpret(odd, dt.uint16), mask_abs, mask=m16)
-                            peak = reg.vreduce_max_datablock(reg.vmax(a0, a1, mask=m16), mask=m16)
-                            # ceil(log2(amax/6)) increments only above a 1.5 significand.
-                            biased = reg.vshr(reg.vadd(peak, reg.vdups(63, dt.uint16, mask=m16), mask=m16), 7, mask=m16)
-                            g = reg.vmax(biased, reg.vdups(3, dt.uint16, mask=m16), mask=m16)
-                            exp = reg.vsub(g, reg.vdups(2, dt.uint16, mask=m16), mask=m16)
-                            inv = reg.vshl(reg.vsub(reg.vdups(254, dt.uint16, mask=m16), exp, mask=m16), 7, mask=m16)
-                            lane = reg.varange(dt.uint16(0), dt.uint16)
-                            mul = reg.vreinterpret(reg.vgather_reg(inv, reg.vshr(lane, 4, mask=m16)), dt.bfloat16)
-                            ea = _e2m1(even, mul, m16)
-                            ob = _e2m1(odd, mul, m16)
-                            packed = reg.vbitwise_or(ea, reg.vshl(ob, 4, mask=m16), mask=m16)
-                            reg.vstore_pack(ix, j * 128, packed, m16, pack_mode=reg.PackMode.B16_TO_B8)
-                            reg.vstore_pack(scale_ub, j * 32, exp, vl8, pack_mode=reg.PackMode.B16_TO_B8)
-                        reg.vmem_bar(mode="vst_vld")
-                        idx = reg.varange(dt.uint8(0), dt.uint8)
-                        lookup = reg.vbitwise_or(
-                            reg.vshl(reg.vbitwise_and(idx, reg.vdups(0x38, dt.uint8, mask=m8), mask=m8), 2, mask=m8),
-                            reg.vbitwise_and(idx, reg.vdups(7, dt.uint8, mask=m8), mask=m8),
-                            mask=m8,
-                        )
-                        reg.vstore(packed_ub, 0, reg.vgather_reg(reg.vload(scale_ub, 0), lookup), m8)
-                    vec_pipe_barrier(PIPE.ALL)
-                    mem_copy(iq_out[0:rows, core * 64 : (core + 1) * 64], ix)
-                    scales = from_tensor(packed_ub, dt.uint8, make_layout((rows, 4), stride=(4, 1)))
-                    mem_copy(is_out[0:rows, core * 4 : (core + 1) * 4], scales)
+                            for t in d.range(rows, unroll=rows):
+                                tail = t * 128 + 64
+                                raw = reg.vload_unpack(t2_dyn, tail, unpack_mode=reg.UnpackMode.B16_TO_B32)
+                                fp = reg.vcast(raw, dt.float32, mask=fm)
+                                pair = reg.vreinterpret(
+                                    reg.vgather_reg(reg.vreinterpret(fp, dt.int32), pair_idx), dt.float32
+                                )
+                                rot = reg.vmul(pair, sign, mask=fm)
+                                out = reg.vmadd(
+                                    rot, reg.vload(s_ub, t * 64), reg.vmul(fp, reg.vload(c_ub, t * 64), mask=fm), mask=fm
+                                )
+                                bf = reg.vcast(out, dt.bfloat16, mask=fm, rounding=RoundingMode.RN)
+                                reg.vstore_pack(t2_dyn, tail, bf, fm, pack_mode=reg.PackMode.B32_TO_B16)
+                            reg.vmem_bar(mode="vst_vld")
+                            mask_abs = reg.vdups(0x7FFF, dt.uint16, mask=m16)
+                            for j in d.range_constexpr(3):
+                                even, odd = reg.vload_deinterleave(t2_dyn, j * 256)
+                                a0 = reg.vbitwise_and(reg.vreinterpret(even, dt.uint16), mask_abs, mask=m16)
+                                a1 = reg.vbitwise_and(reg.vreinterpret(odd, dt.uint16), mask_abs, mask=m16)
+                                peak = reg.vreduce_max_datablock(reg.vmax(a0, a1, mask=m16), mask=m16)
+                                # ceil(log2(amax/6)) increments only above a 1.5 significand.
+                                biased = reg.vshr(reg.vadd(peak, reg.vdups(63, dt.uint16, mask=m16), mask=m16), 7, mask=m16)
+                                g = reg.vmax(biased, reg.vdups(3, dt.uint16, mask=m16), mask=m16)
+                                exp = reg.vsub(g, reg.vdups(2, dt.uint16, mask=m16), mask=m16)
+                                inv = reg.vshl(reg.vsub(reg.vdups(254, dt.uint16, mask=m16), exp, mask=m16), 7, mask=m16)
+                                lane = reg.varange(dt.uint16(0), dt.uint16)
+                                mul = reg.vreinterpret(reg.vgather_reg(inv, reg.vshr(lane, 4, mask=m16)), dt.bfloat16)
+                                ea = _e2m1(even, mul, m16)
+                                ob = _e2m1(odd, mul, m16)
+                                packed = reg.vbitwise_or(ea, reg.vshl(ob, 4, mask=m16), mask=m16)
+                                reg.vstore_pack(ix, j * 128, packed, m16, pack_mode=reg.PackMode.B16_TO_B8)
+                                reg.vstore_pack(scale_ub, j * 32, exp, vl8, pack_mode=reg.PackMode.B16_TO_B8)
+                            reg.vmem_bar(mode="vst_vld")
+                            idx = reg.varange(dt.uint8(0), dt.uint8)
+                            lookup = reg.vbitwise_or(
+                                reg.vshl(reg.vbitwise_and(idx, reg.vdups(0x38, dt.uint8, mask=m8), mask=m8), 2, mask=m8),
+                                reg.vbitwise_and(idx, reg.vdups(7, dt.uint8, mask=m8), mask=m8),
+                                mask=m8,
+                            )
+                            reg.vstore(packed_ub, 0, reg.vgather_reg(reg.vload(scale_ub, 0), lookup), m8)
+                        vec_pipe_barrier(PIPE.ALL)
+                        mem_copy(iq_out[0:rows, core * 64 : (core + 1) * 64], ix)
+                        scales = from_tensor(packed_ub, dt.uint8, make_layout((rows, 4), stride=(4, 1)))
+                        mem_copy(is_out[0:rows, core * 4 : (core + 1) * 4], scales)
+                    else:
+                        with vf(mode="simd"):
+                            m16 = reg.create_mask("all", elem_bits=16)
+                            reg.vstore(q_x, 0, reg.vload(t2_dyn, 0), m16)
+                else:
+                    if core % 4 == 3:
+                        with vf(mode="simd"):
+                            full = reg.full_mask()
+                            m16 = reg.create_mask("all", elem_bits=16)
+                            for t in d.range(rows, unroll=rows):
+                                idx = t * 128 + 64
+                                pair = reg.vload(t2_dyn, idx)
+                                even = reg.vcast(pair, dt.float32, mask=m16, reg_layout=reg.RegLayout.ZERO)
+                                odd = reg.vcast(pair, dt.float32, mask=m16, reg_layout=reg.RegLayout.ONE)
+                                cs = reg.vload(c_ub, t * 64)
+                                sn = reg.vload(s_ub, t * 64)
+                                co, _ = reg.vdeinterleave(cs, cs)
+                                si, _ = reg.vdeinterleave(sn, sn)
+                                e = reg.vsub(reg.vmul(even, co, mask=full), reg.vmul(odd, si, mask=full), mask=full)
+                                o = reg.vadd(reg.vmul(odd, co, mask=full), reg.vmul(even, si, mask=full), mask=full)
+                                merged, _ = reg.vinterleave(e, o)
+                                reg.vstore_pack(
+                                    t2_dyn,
+                                    idx,
+                                    reg.vcast(merged, dt.bfloat16, mask=full, rounding=RoundingMode.RN),
+                                    full,
+                                    pack_mode=reg.PackMode.B32_TO_B16,
+                                )
+                            reg.vmem_bar(mode="vst_vld")
+                        vec_pipe_barrier(PIPE.ALL)
+                    mem_copy(q_out[0:rows, core * 128 : (core + 1) * 128], t2_dyn[:rows, None])
+                    vec_pipe_barrier(PIPE.MTE3)
+                    if d.const_expr(not indexed):
+                        if core == 0:
+                            for t in d.range(rows, unroll=rows):
+                                mem_copy(q_sc[:64], q_scale_pad[t : t + 1, 0:64].reshape(64))
+                                vec_pipe_barrier(PIPE.ALL)
+                                mem_copy(q_scale[t : t + 1, 0:40].reshape(40), q_sc[:40])
+                                vec_pipe_barrier(PIPE.ALL)
 
-            t2 = bridge2.next_read()
-            main_sub = 1 if indexed else 0
-            if sub == main_sub:
-                if core % 4 == 3:
-                    with vf(mode="simd"):
-                        full = reg.full_mask()
-                        m16 = reg.create_mask("all", elem_bits=16)
-                        for t in d.range(rows, unroll=rows):
-                            idx = t * 128 + 64
-                            pair = reg.vload(t2, idx)
-                            even = reg.vcast(pair, dt.float32, mask=m16, reg_layout=reg.RegLayout.ZERO)
-                            odd = reg.vcast(pair, dt.float32, mask=m16, reg_layout=reg.RegLayout.ONE)
-                            cs = reg.vload(c_ub, t * 64)
-                            sn = reg.vload(s_ub, t * 64)
-                            co, _ = reg.vdeinterleave(cs, cs)
-                            si, _ = reg.vdeinterleave(sn, sn)
-                            e = reg.vsub(reg.vmul(even, co, mask=full), reg.vmul(odd, si, mask=full), mask=full)
-                            o = reg.vadd(reg.vmul(odd, co, mask=full), reg.vmul(even, si, mask=full), mask=full)
-                            merged, _ = reg.vinterleave(e, o)
-                            reg.vstore_pack(
-                                t2,
-                                idx,
-                                reg.vcast(merged, dt.bfloat16, mask=full, rounding=RoundingMode.RN),
-                                full,
-                                pack_mode=reg.PackMode.B32_TO_B16,
+            else:
+                if d.const_expr(indexed):
+                    projected = bridge_i.next_read()
+                    if sub == 0:
+                        ix = Buffer(MemLoc.UB, dt.uint8, make_layout((rows, 64)))
+                        scale_ub = Buffer(MemLoc.UB, dt.uint8, make_layout((256,)))
+                        packed_ub = Buffer(MemLoc.UB, dt.uint8, make_layout((256,)))
+                        with vf(mode="simd"):
+                            fm = reg.full_mask()
+                            m16 = reg.create_mask("all", elem_bits=16)
+                            m8 = reg.create_mask("all", elem_bits=8)
+                            vl8 = reg.create_mask("vl8", elem_bits=16)
+                            lane = reg.varange(dt.int32(0), dt.int32)
+                            pair_idx = reg.vreinterpret(
+                                reg.vbitwise_xor(lane, reg.vdups(1, dt.int32, mask=fm), mask=fm), dt.uint32
                             )
-                        reg.vmem_bar(mode="vst_vld")
-                    vec_pipe_barrier(PIPE.ALL)
-                mem_copy(q_out[0:rows, core * 128 : (core + 1) * 128], t2[:rows, None])
-                vec_pipe_barrier(PIPE.MTE3)
-                if d.const_expr(not indexed):
-                    if core == 0:
-                        for t in d.range(rows, unroll=rows):
-                            mem_copy(q_sc[:64], q_scale_pad[t : t + 1, 0:64].reshape(64))
-                            vec_pipe_barrier(PIPE.ALL)
-                            mem_copy(q_scale[t : t + 1, 0:40].reshape(40), q_sc[:40])
-                            vec_pipe_barrier(PIPE.ALL)
+                            parity = reg.vbitwise_and(lane, reg.vdups(1, dt.int32, mask=fm), mask=fm)
+                            sign = reg.vselect(
+                                reg.vdups(1.0, dt.float32, mask=fm),
+                                reg.vdups(-1.0, dt.float32, mask=fm),
+                                cond_mask=reg.vne(parity, reg.vdups(0, dt.int32, mask=fm), mask=fm),
+                            )
+                            for t in d.range(rows, unroll=rows):
+                                tail = t * 128 + 64
+                                raw = reg.vload_unpack(projected, tail, unpack_mode=reg.UnpackMode.B16_TO_B32)
+                                fp = reg.vcast(raw, dt.float32, mask=fm)
+                                pair = reg.vreinterpret(
+                                    reg.vgather_reg(reg.vreinterpret(fp, dt.int32), pair_idx), dt.float32
+                                )
+                                rot = reg.vmul(pair, sign, mask=fm)
+                                out = reg.vmadd(
+                                    rot, reg.vload(s_ub, t * 64), reg.vmul(fp, reg.vload(c_ub, t * 64), mask=fm), mask=fm
+                                )
+                                bf = reg.vcast(out, dt.bfloat16, mask=fm, rounding=RoundingMode.RN)
+                                reg.vstore_pack(projected, tail, bf, fm, pack_mode=reg.PackMode.B32_TO_B16)
+                            reg.vmem_bar(mode="vst_vld")
+                            mask_abs = reg.vdups(0x7FFF, dt.uint16, mask=m16)
+                            for j in d.range_constexpr(3):
+                                even, odd = reg.vload_deinterleave(projected, j * 256)
+                                a0 = reg.vbitwise_and(reg.vreinterpret(even, dt.uint16), mask_abs, mask=m16)
+                                a1 = reg.vbitwise_and(reg.vreinterpret(odd, dt.uint16), mask_abs, mask=m16)
+                                peak = reg.vreduce_max_datablock(reg.vmax(a0, a1, mask=m16), mask=m16)
+                                # ceil(log2(amax/6)) increments only above a 1.5 significand.
+                                biased = reg.vshr(reg.vadd(peak, reg.vdups(63, dt.uint16, mask=m16), mask=m16), 7, mask=m16)
+                                g = reg.vmax(biased, reg.vdups(3, dt.uint16, mask=m16), mask=m16)
+                                exp = reg.vsub(g, reg.vdups(2, dt.uint16, mask=m16), mask=m16)
+                                inv = reg.vshl(reg.vsub(reg.vdups(254, dt.uint16, mask=m16), exp, mask=m16), 7, mask=m16)
+                                lane = reg.varange(dt.uint16(0), dt.uint16)
+                                mul = reg.vreinterpret(reg.vgather_reg(inv, reg.vshr(lane, 4, mask=m16)), dt.bfloat16)
+                                ea = _e2m1(even, mul, m16)
+                                ob = _e2m1(odd, mul, m16)
+                                packed = reg.vbitwise_or(ea, reg.vshl(ob, 4, mask=m16), mask=m16)
+                                reg.vstore_pack(ix, j * 128, packed, m16, pack_mode=reg.PackMode.B16_TO_B8)
+                                reg.vstore_pack(scale_ub, j * 32, exp, vl8, pack_mode=reg.PackMode.B16_TO_B8)
+                            reg.vmem_bar(mode="vst_vld")
+                            idx = reg.varange(dt.uint8(0), dt.uint8)
+                            lookup = reg.vbitwise_or(
+                                reg.vshl(reg.vbitwise_and(idx, reg.vdups(0x38, dt.uint8, mask=m8), mask=m8), 2, mask=m8),
+                                reg.vbitwise_and(idx, reg.vdups(7, dt.uint8, mask=m8), mask=m8),
+                                mask=m8,
+                            )
+                            reg.vstore(packed_ub, 0, reg.vgather_reg(reg.vload(scale_ub, 0), lookup), m8)
+                        vec_pipe_barrier(PIPE.ALL)
+                        mem_copy(iq_out[0:rows, core * 64 : (core + 1) * 64], ix)
+                        scales = from_tensor(packed_ub, dt.uint8, make_layout((rows, 4), stride=(4, 1)))
+                        mem_copy(is_out[0:rows, core * 4 : (core + 1) * 4], scales)
+                t2_st = bridge2.next_read()
+                main_sub = 1 if indexed else 0
+                if sub == main_sub:
+                    if core % 4 == 3:
+                        with vf(mode="simd"):
+                            full = reg.full_mask()
+                            m16 = reg.create_mask("all", elem_bits=16)
+                            for t in d.range(rows, unroll=rows):
+                                idx = t * 128 + 64
+                                pair = reg.vload(t2_st, idx)
+                                even = reg.vcast(pair, dt.float32, mask=m16, reg_layout=reg.RegLayout.ZERO)
+                                odd = reg.vcast(pair, dt.float32, mask=m16, reg_layout=reg.RegLayout.ONE)
+                                cs = reg.vload(c_ub, t * 64)
+                                sn = reg.vload(s_ub, t * 64)
+                                co, _ = reg.vdeinterleave(cs, cs)
+                                si, _ = reg.vdeinterleave(sn, sn)
+                                e = reg.vsub(reg.vmul(even, co, mask=full), reg.vmul(odd, si, mask=full), mask=full)
+                                o = reg.vadd(reg.vmul(odd, co, mask=full), reg.vmul(even, si, mask=full), mask=full)
+                                merged, _ = reg.vinterleave(e, o)
+                                reg.vstore_pack(
+                                    t2_st,
+                                    idx,
+                                    reg.vcast(merged, dt.bfloat16, mask=full, rounding=RoundingMode.RN),
+                                    full,
+                                    pack_mode=reg.PackMode.B32_TO_B16,
+                                )
+                            reg.vmem_bar(mode="vst_vld")
+                        vec_pipe_barrier(PIPE.ALL)
+                    mem_copy(q_out[0:rows, core * 128 : (core + 1) * 128], t2_st[:rows, None])
+                    vec_pipe_barrier(PIPE.MTE3)
+                    if d.const_expr(not indexed):
+                        if core == 0:
+                            for t in d.range(rows, unroll=rows):
+                                mem_copy(q_sc[:64], q_scale_pad[t : t + 1, 0:64].reshape(64))
+                                vec_pipe_barrier(PIPE.ALL)
+                                mem_copy(q_scale[t : t + 1, 0:40].reshape(40), q_sc[:40])
+                                vec_pipe_barrier(PIPE.ALL)
 
             set_ctrl(saved_ctrl)
 

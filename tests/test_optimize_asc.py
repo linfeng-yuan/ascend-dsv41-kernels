@@ -17,7 +17,7 @@ GRID24_TAR = ROOT / "dist" / "rsi-r2-grid" / "rsi-r2-grid-source.tar.gz"
 
 def test_track_f_generated_units_are_optimized_and_idempotent():
     track_f_files = sorted(GENERATED.glob("track_f_*.asc"))
-    assert len(track_f_files) == 9
+    assert len(track_f_files) == 10
     for path in track_f_files:
         src = path.read_text(encoding="utf-8")
         assert "__builtin_ctz" in src, path.name

@@ -26,4 +26,9 @@ def device_program(factory: Callable[_P, _R]) -> Callable[_P, _R]:
                 programs[key] = factory(*args, **kwargs)
             return programs[key]
 
+    def clear():
+        with lock:
+            programs.clear()
+
+    setattr(get, "cache_clear", clear)
     return get

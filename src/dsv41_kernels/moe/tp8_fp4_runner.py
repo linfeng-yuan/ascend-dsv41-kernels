@@ -152,6 +152,11 @@ class TP8FP4MoERunner:
 
         grid = stream_grid(npu.current_stream())
         compiling_graph = npu.is_current_stream_capturing()
+        if (tokens > TARGET_TOKENS and not self.draft and self.config.slices == 4
+                and not compiling_graph and (tokens > 256 or grid.num_aic < 32)):
+            from .prefill import run_prefill
+
+            return run_prefill(hidden_states, topk_ids, topk_weights, weights, routed_scaling_factor, grid.num_aic)
         if compiling_graph and capture is None:
             raise ValueError("Pass a graph-specific capture token")
         config = FP4MoEConfig(
