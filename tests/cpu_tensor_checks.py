@@ -44,7 +44,8 @@ def test_fusion_configs():
     ("draft", "tokens", "capturing"),
     [(False, n, False) for n in (1, 5, 6, 7, 35, 2048, 2049)] + [(True, 1, False), (True, 5, False), (True, 7, True)],
 )
-def test_tp8_fp4_local_padding_and_dispatch(monkeypatch, draft, tokens, capturing):
+@pytest.mark.parametrize("n", [28, 32, 36])
+def test_tp8_fp4_local_padding_and_dispatch(monkeypatch, draft, tokens, capturing, n):
     rows, experts, topk = (5, 128, 3) if draft else (6, 384, 6)
     cols = 5120
     groups = (tokens + rows - 1) // rows
@@ -63,7 +64,8 @@ def test_tp8_fp4_local_padding_and_dispatch(monkeypatch, draft, tokens, capturin
     seen_ids = []
     seen_prob = []
 
-    def compile_local(config, *, draft: bool, batched: bool):
+    def compile_local(config, *, draft: bool, batched: bool, grid):
+        assert (grid.num_aic, grid.num_aiv) == (n, 2 * n)
         assert draft == runner.draft
         assert config.pramp_mode == 0
 
@@ -81,14 +83,21 @@ def test_tp8_fp4_local_padding_and_dispatch(monkeypatch, draft, tokens, capturin
 
         return launch
 
-    monkeypatch.setitem(
-        sys.modules,
-        "torch_npu",
-        SimpleNamespace(npu=SimpleNamespace(is_current_stream_capturing=lambda: capturing)),
+    quota = {"cube_core_num": 28, "vector_core_num": 55}
+    npu = SimpleNamespace(
+        is_current_stream_capturing=lambda: capturing,
+        current_stream=lambda: None,
+        get_stream_limit=lambda stream: quota,
     )
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu=npu))
+    monkeypatch.setattr(torch, "npu", npu, raising=False)
     monkeypatch.setattr(tp8_fp4_runner, "check_device", lambda *args: None)
     monkeypatch.setattr(local_fp4, "compile_local_fp4", compile_local)
     runner = TP8FP4MoERunner(draft=draft)
+    with pytest.raises(RuntimeError, match="Insufficient MIX stream quota"):
+        runner.run_local(x, ids, prob, weights, routed_scaling_factor=1.5)
+    assert not launch_sizes
+    quota.update(cube_core_num=n, vector_core_num=2 * n)
     if capturing:
         with pytest.raises(ValueError, match="capture token"):
             runner.run_local(x, ids, prob, weights)

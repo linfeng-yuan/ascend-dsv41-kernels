@@ -8,6 +8,7 @@ import triton
 import triton.language as tl
 
 from .._internal.checks import check_device, check_tensor
+from .._internal.core_grid import stream_grid
 from .._internal.sampling import _TL_RAND_MIN, _murmur3_mix
 from ..comm import UbMemWindowContext
 from ..comm.config import DATA_OFFSET, SLOT_BYTES
@@ -305,7 +306,8 @@ def run_tp8_verify_and_sample(
     pause = ctx.config.poll_pause_cycles
     w = ctx.private_window() if fused and tagged else ctx.window
     if fused:
-        resolve = compile_fused_verify(idx_mapping.dtype == torch.int64, config, tagged, pause)
+        grid = stream_grid(torch.npu.current_stream())
+        resolve = compile_fused_verify(idx_mapping.dtype == torch.int64, config, tagged, pause, grid)
     else:
         resolve = compile_resolve(m, pause)
     scratch = x.new_empty(72, dtype=torch.int32)
@@ -313,7 +315,7 @@ def run_tp8_verify_and_sample(
     sizes = x.new_empty(2, dtype=torch.int32)
     counts = x.new_empty(2, dtype=torch.int64) if table is not None else sampled
     args = (x, cache.data_ptr(), cache.stride(0) * 2, cache.stride(1) * 2, scratch, sampled, sizes, w, ctx.rank)
-    ctx.prepare_launch(x)
+    ctx.prepare_launch(x, aiv=grid.num_aiv if fused else 16)
     if fused:
         resolve(
             *args,

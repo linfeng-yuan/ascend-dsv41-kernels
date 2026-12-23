@@ -10,6 +10,7 @@ mHC output, and mode 2 additionally publishes MXFP8 with column-major scales.
 from functools import cache
 
 from .._internal import sync_contract
+from .._internal.core_grid import PUSH40_LANES, TRACK_F_GRID, CoreGrid
 from ..comm.config import (
     ARRIVE_OFFSET,
     BF16_BYTES,
@@ -35,7 +36,7 @@ K_MHC = R_DIM * H_DIM
 OUT_C = 24
 ITERS_MHC = 20
 
-P40_AIVS = 40
+P40_AIVS = PUSH40_LANES
 P40_W = H_DIM // P40_AIVS  # 128 = 64 + 64 (exact full-mask vectors!)
 P40_ELEMS = T * P40_W  # 768 BF16 = 1536 B
 P40_BYTES = P40_ELEMS * BF16_BYTES
@@ -59,9 +60,13 @@ GEMM_SF_MIN_BYTES = (H_DIM // 64) * GEMM_SF_COL_STRIDE * 2  # 960 B
 
 
 @cache
-def build_w4b_stage(spec: FusedLayerSpec):
+def build_w4b_stage(spec: FusedLayerSpec, *, boundary_moe: bool = False, grid: CoreGrid = TRACK_F_GRID):
     """Return FP4 Push-40 plus the R19 MegaMHC epilogue for the frozen wire layout."""
-    mhc_mode = spec.w4b_mhc_mode
+    mhc_mode = -1 if boundary_moe else spec.w4b_mhc_mode
+    push_lanes = grid.w4b_push_lanes
+    epoch_lane = grid.w4b_epoch_lane
+    sink_start = grid.w4b_sink_start
+    peer_start = grid.w4b_peer_start
     t_dim = spec.num_tokens
     gsf_col_stride = spec.w4b_gsf_stride
     p40_elems = t_dim * P40_W
@@ -262,9 +267,9 @@ def build_w4b_stage(spec: FusedLayerSpec):
             res_ub = from_tensor(ub_slab, dt.bfloat16, make_layout((t_dim * R_DIM, P40_W)), offset=78912)
             comb_ub = from_tensor(ub_slab, dt.float32, make_layout((t_dim * 16,)), offset=85056)
             if d.const_expr(has_mhc):
-                if aiv <= 40 or (aiv >= 44 and aiv < 44 + WORLD_SIZE - 1):
+                if aiv <= epoch_lane or (aiv >= peer_start and aiv < peer_start + WORLD_SIZE - 1):
                     mem_copy(from_tensor(peers, dt.uint32, make_layout((2 * WORLD_SIZE,))), _peer_table(window))
-                if aiv < 20:
+                if aiv < push_lanes:
                     c_off = aiv * P40_W
                     _r19_residual_inputs(
                         res_ub,
@@ -289,7 +294,7 @@ def build_w4b_stage(spec: FusedLayerSpec):
                 c_off = aiv * P40_W
                 slice_off = aiv * p40_bytes
                 s_ub = from_tensor(ub_slab, dt.bfloat16, make_layout((t_dim, P40_W)), offset=23104)
-                if aiv < 20:
+                if aiv < push_lanes:
                     loc_off = DATA_OFFSET + slot * SLOT_BYTES + rank * region_bytes + slice_off
                     mem_copy(
                         from_tensor(rows, dt.bfloat16, make_layout((p40_elems,)), offset=rank * p40_bytes),
@@ -363,10 +368,10 @@ def build_w4b_stage(spec: FusedLayerSpec):
                             options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
                         )
                 vec_pipe_barrier(PIPE.MTE3)
-            elif aiv == 40:
+            elif aiv == epoch_lane:
                 vec_pipe_barrier(PIPE.ALL)
             elif d.const_expr(mhc_mode >= 0):
-                if aiv >= 41 and aiv <= 43:
+                if aiv >= sink_start and aiv < peer_start:
                     mem_copy(sc_ub[0:3], scale_gm[0:3])
                     mem_copy(bs_ub[0:OUT_C], base_gm[0:OUT_C])
                     vec_pipe_barrier(PIPE.ALL)
@@ -391,11 +396,11 @@ def build_w4b_stage(spec: FusedLayerSpec):
             # Step B: the 40 data workers can compute the local residual while
             # the control workers publish and poll. AIV 40 still owns DONE.
             if d.const_expr(has_mhc):
-                if aiv >= 44 and aiv < 44 + WORLD_SIZE - 1:
-                    peer = (rank + aiv - 43) % WORLD_SIZE
+                if aiv >= peer_start and aiv < peer_start + WORLD_SIZE - 1:
+                    peer = (rank + aiv - peer_start + 1) % WORLD_SIZE
                     _r19_exchange(window, peers, rank, peer, slot, epoch)
             else:
-                if aiv == 40:
+                if aiv == epoch_lane:
                     arrive_off = ARRIVE_OFFSET + slot * FLAG_ROW_BYTES
                     _publish(peers, rank, arrive_off, epoch)
                     _wait_for_peers(window, rank, arrive_off, (slot + 1) & (NUM_SLOTS - 1), epoch, ub_slab)
@@ -403,7 +408,7 @@ def build_w4b_stage(spec: FusedLayerSpec):
             if d.const_expr(mhc_mode >= 0):
                 if aiv < P40_AIVS:
                     c_off = aiv * P40_W
-                    if aiv >= 20:
+                    if aiv >= push_lanes:
                         _r19_residual_inputs(
                             res_ub,
                             comb_ub,
@@ -504,7 +509,7 @@ def build_w4b_stage(spec: FusedLayerSpec):
             if aiv < P40_AIVS:
                 c_off = aiv * P40_W
                 slice_off = aiv * p40_bytes
-                if aiv >= 20:
+                if aiv >= push_lanes:
                     mem_copy(from_tensor(rows, dt.bfloat16, make_layout((p40_elems,)), offset=rank * p40_bytes), buf)
                 if d.const_expr(has_mhc):
                     for step in range_constexpr(1, WORLD_SIZE):
@@ -658,16 +663,16 @@ def build_w4b_stage(spec: FusedLayerSpec):
 
             # Step E: 3-way parallel (DONE+epoch+1 || Dual-Token Sinkhorn || Hot-UB RMSNorm+gemm_sf!)
             if d.const_expr(mhc_mode >= 0):
-                if aiv == 40:
+                if aiv == epoch_lane:
                     scalar.vec_store_bypass(_counter(window).ptr(0), epoch + dt.uint64(1))
                     scalar.data_barrier(scope="gm")
-                elif aiv >= 44 and aiv < 44 + WORLD_SIZE - 1:
-                    peer_d = (rank + aiv - 43) % WORLD_SIZE
+                elif aiv >= peer_start and aiv < peer_start + WORLD_SIZE - 1:
+                    peer_d = (rank + aiv - peer_start + 1) % WORLD_SIZE
                     d_addr = dt.int64(peers[peer_d]) + DONE_OFFSET + slot * FLAG_ROW_BYTES + rank * CACHE_LINE_BYTES
                     scalar.vec_store_bypass(_gm_view(d_addr, 1, dt.uint64).ptr(0), epoch)
                     scalar.data_barrier(scope="gm")
             else:
-                if aiv == 40:
+                if aiv == epoch_lane:
                     vec_pipe_barrier(PIPE.ALL)
                     _publish(peers, rank, DONE_OFFSET + slot * FLAG_ROW_BYTES, epoch)
                     scalar.vec_store_bypass(_counter(window).ptr(0), epoch + dt.uint64(1))
@@ -904,8 +909,8 @@ def build_w4b_stage(spec: FusedLayerSpec):
                             reg.vmem_bar(mode="vst_vld")
                         mem_copy(y_bf16_gm[0:t_dim, c_off : c_off + P40_W], y_bf_ub)
                     vec_pipe_barrier(PIPE.MTE3)
-                elif aiv >= 41 and aiv <= 43:
-                    pair_id = aiv - 41
+                elif aiv >= sink_start and aiv < peer_start:
+                    pair_id = aiv - sink_start
                     tok0 = pair_id * 2
                     p_pair = from_tensor(ub_slab, dt.float32, make_layout((2 * P40_AIVS * PART_STRIDE,)), offset=256)
                     if d.const_expr(t_dim == 6):
@@ -1127,7 +1132,7 @@ def build_w4b_stage(spec: FusedLayerSpec):
 
 
 @cache
-def compile_w4b_standalone(spec: FusedLayerSpec):
+def compile_w4b_standalone(spec: FusedLayerSpec, grid: CoreGrid = TRACK_F_GRID):
     """Compile local FP4 plus Push-40 mHC as one standalone device launch."""
     import cannbotdsl as d
     from cannbotdsl import PIPE, Tensor, host, is_aic, is_aiv, kernel
@@ -1162,8 +1167,9 @@ def compile_w4b_standalone(spec: FusedLayerSpec):
     FP4_S = spec.fp4_moe.slices
     gsf_bytes = (H_DIM // 64) * spec.w4b_gsf_stride * 2
     use_fast_gate = not draft and spec.fp4_moe.fast_gate
-    fp4_moe_body = build_fp4_moe_stage(spec)
-    epilogue = build_w4b_stage(spec)
+    resident_aic = grid.num_aic
+    fp4_moe_body = build_fp4_moe_stage(spec, grid=grid)
+    epilogue = build_w4b_stage(spec, grid=grid)
 
     class StandaloneFP4Push40:
         @property
@@ -1411,7 +1417,7 @@ def compile_w4b_standalone(spec: FusedLayerSpec):
             norm_eps: dt.float32,
             hc_eps: dt.float32,
         ):
-            self.fused[32](
+            self.fused[resident_aic](
                 ids,
                 x,
                 sx,

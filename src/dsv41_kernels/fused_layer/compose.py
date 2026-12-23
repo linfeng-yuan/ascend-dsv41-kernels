@@ -873,6 +873,11 @@ def fused_decode_layer(
     else:
         args += (0, 0.0, 0.0)
 
+    import torch
+
+    from .._internal.core_grid import TRACK_F_GRID, stream_grid
+
+    stream_grid(torch.npu.current_stream(), TRACK_F_GRID)
     wait_for_ubmem_producer()
     compile_fused_decode_layer(spec)(*args)
     return FusedLayerResult(attn_bundle.w4a.attention, y, expert_output, next_mhc)

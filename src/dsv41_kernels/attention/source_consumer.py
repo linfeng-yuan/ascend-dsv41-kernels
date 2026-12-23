@@ -7,6 +7,7 @@ import torch
 import triton
 import triton.language as tl
 
+from .._internal.core_grid import TRACK_F_GRID, stream_grid
 from .._internal.sync_contract import STANDALONE_CONSUMER_SCORE_READY
 from .qsli_decode import _finish_qsli, _publish_qsli_plan, can_decode_qsli
 
@@ -259,6 +260,7 @@ def compile_source_consumer(
     *,
     body_only=False,
     score_ring_depth=2,
+    grid=TRACK_F_GRID,
 ):
     """Keep stock MXFP4 dot and ordered BF16 accumulation. Fuse only candidate selection."""
     import cannbotdsl as d
@@ -282,7 +284,10 @@ def compile_source_consumer(
     from cannbotdsl.ops.sync import PIPE, global_sync_all, vec_pipe_barrier, vec_sync_block_arrive, vec_sync_block_wait
     from cannbotdsl.tensor import tile_slice
 
-    ntiles = 32 // ((rows + 1) // 2)
+    if (body_only or prefix_stride is not None) and grid != TRACK_F_GRID:
+        raise ValueError("Fused R21 consumer requires the 32/64 owner layout")
+    blocks = grid.num_aic
+    ntiles = blocks // ((rows + 1) // 2)
 
     # Radix threshold in transformed BF16 order. Ties keep the L20 candidate order.
     @d.jit
@@ -603,7 +608,7 @@ def compile_source_consumer(
         out: Tensor,
         lens: Tensor,
     ):
-        _reindex[32](q, qs, w, k, ks, table, pos, cu, used, cand, length, scores, out, lens)
+        _reindex[blocks](q, qs, w, k, ks, table, pos, cu, used, cand, length, scores, out, lens)
 
     S = d.TensorSpec
     specs = (
@@ -907,6 +912,7 @@ def run_qkv_source_consumer(
     if x_fp8.shape[0] != rows or positions.shape != (rows,) or scale_stride not in (rows, 32):
         raise ValueError("C1 QKV consumer requires six rows and scale stride 6 or 32")
     query = q_out.view(rows, 8, 512)
+    stream_grid(torch.npu.current_stream(), TRACK_F_GRID)
     program = compile_source_consumer(
         rows,
         key.shape[0],
@@ -1043,6 +1049,7 @@ def run_source_consumer(
         positions.dtype,
         ratio,
         score_ring_depth=score_ring_depth,
+        grid=stream_grid(torch.npu.current_stream()),
     )(
         q.view(rows * 32, 64),
         scales.view(rows * 32, 4),

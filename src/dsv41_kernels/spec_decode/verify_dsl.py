@@ -4,13 +4,14 @@
 from collections.abc import Callable
 from typing import Any
 
+from .._internal.core_grid import CoreGrid
 from .._internal.programs import device_program
 from ..comm.config import VERIFY_INBOX_OFFSET
 
 
 @device_program
 def compile_fused_verify(
-    idx_int64: bool, stage_config: tuple[int, ...] | None, tagged: bool, pause: int
+    idx_int64: bool, stage_config: tuple[int, ...] | None, tagged: bool, pause: int, grid: CoreGrid
 ) -> Callable[..., Any]:
     """Compile counted TP8 sampling with optional post-stage and a fixed wire protocol."""
     inbox_offset = VERIFY_INBOX_OFFSET
@@ -18,6 +19,12 @@ def compile_fused_verify(
     if stage:
         mask_id, page_size, stride, pages, max_len, hist, bin_width = stage_config
     active_readers = 54 if stage else 16
+    # The first 48 stats and six RNG owners define the reduction order.
+    # At 56 AIVs, two RNG owners stage constants before computing their rows.
+    # Workers 54/55 reset/count before the fence and 55 releases the next slot afterwards.
+    workers = grid.num_aiv
+    stage_base = 52 if workers == 56 else 54
+    reset_owner, credit_owner, count_owner = (54, 55, 55) if workers == 56 else (58, 59, 63)
     m = 6
     with_counts = True
     stats_only = False
@@ -123,7 +130,7 @@ def compile_fused_verify(
 
     @jit
     def _stage_constants(b, qslots, qpad, qids, seqstart, otemp, oseeds, temp, seeds, req):
-        if b == 54:
+        if b == stage_base:
             buf = Buffer(MemLoc.UB, dt.int32, make_layout((2048,)))
             with vf(mode="simd"):
                 fm = reg.full_mask()
@@ -135,7 +142,7 @@ def compile_fused_verify(
             for j in range_constexpr(5, 16):
                 scalar.vec_store_bypass(slots.ptr(j), dt.int32(-1))
             mem_copy(slots[16:2048], buf[:2032])
-        elif b == 55:
+        elif b == stage_base + 1:
             buf1 = Buffer(MemLoc.UB, dt.int32, make_layout((512,)))
             with vf(mode="simd"):
                 fm = reg.full_mask()
@@ -147,13 +154,13 @@ def compile_fused_verify(
             buf1[1] = dt.int32(16843008)
             vec_pipe_barrier(PIPE.ALL)
             mem_copy(_gm_view(dt.int64(qpad), 512, dt.int32), buf1)
-        elif b == 56:
+        elif b == stage_base + 2:
             scalar.vec_store_bypass(
                 _gm_view(dt.int64(otemp), 4, dt.int32).ptr(req),
                 scalar.load_bypass(_gm_view(dt.int64(temp), 4, dt.int32).ptr(req)),
             )
             scalar.vec_store_bypass(_gm_view(dt.int64(oseeds), 4, dt.int64).ptr(req), seeds[req])
-        elif b == 57:
+        elif b == stage_base + 3:
             for j in range_constexpr(1, 5):
                 scalar.vec_store_bypass(_gm_view(dt.int64(qids), 5, dt.int32).ptr(j), dt.int32(mask_id))
             scalar.vec_store_bypass(_gm_view(dt.int64(seqstart), 5, dt.int32).ptr(0), dt.int32(0))
@@ -360,7 +367,7 @@ def compile_fused_verify(
             scalar.vec_store_bypass(dst.ptr(49), dt.int32(mixed))
             scalar.vec_store_bypass(dst.ptr(50), dt.int32(1 if valid else 0))
             scalar.vec_store_bypass(dst.ptr(51), token)
-        elif b == 63:
+        elif b == count_owner:
             if d.const_expr(with_counts):
                 count = dt.int64(0)
                 for i in range_constexpr(m - 1):
@@ -461,7 +468,7 @@ def compile_fused_verify(
             _put_word(dst, 49, dt.int32(mixed), mark)
             _put_word(dst, 50, dt.int32(1 if valid else 0), mark)
             _put_word(dst, 51, token, mark)
-        elif b == 63:
+        elif b == count_owner:
             if d.const_expr(with_counts):
                 count = dt.int64(0)
                 for i in range_constexpr(m - 1):
@@ -529,7 +536,7 @@ def compile_fused_verify(
         second_area = first_area + 2048
         generation = epoch & dt.uint64(65535)
         invalid = dt.uint32((generation ^ dt.uint64(65535)) << 16)
-        if b == 58:
+        if b == reset_owner:
             reset = Buffer(MemLoc.UB, dt.uint32, make_layout((128,)))
             with vf(mode="simd"):
                 fm = reg.full_mask()
@@ -546,7 +553,7 @@ def compile_fused_verify(
         req = dt.int64(idx[0])
         partial = dt.int32(1 if seq[0] < prefill[req] else 0)
         if d.const_expr(stage):
-            if b >= 54 and b < 58:
+            if b >= stage_base and b < stage_base + 4:
                 _stage_constants(b, qslots, qpad, qids, qstart, otemp, oseeds, temp, seeds, req)
         _ring_stats(
             x,
@@ -636,7 +643,7 @@ def compile_fused_verify(
             # Keep the second ring credit and epoch increment. Slot nxt
             # no longer contains any data. The first slot remains owned
             # until every 16-bit half of every result has been consumed.
-            if b == 59:
+            if b == credit_owner:
                 second = epoch + dt.uint64(1)
                 arr2 = ARRIVE_OFFSET + nxt * FLAG_ROW_BYTES
                 _publish(peers, rank, arr2, second)
@@ -908,7 +915,7 @@ def compile_fused_verify(
         req = dt.int64(idx[0])
         partial = dt.int32(1 if seq[0] < prefill[req] else 0)
         if d.const_expr(stage):
-            if b >= 54 and b < 58:
+            if b >= stage_base and b < stage_base + 4:
                 _stage_constants(b, qslots, qpad, qids, qstart, otemp, oseeds, temp, seeds, req)
         _tagged_stats(
             x,
@@ -1360,7 +1367,7 @@ def compile_fused_verify(
             oseeds: dt.uint64,
             staging: dt.uint64,
         ):
-            _resolve[64](
+            _resolve[workers](
                 x,
                 cache,
                 s0,
@@ -1529,7 +1536,7 @@ def compile_fused_verify(
             cu: Tensor,
             counts: Tensor,
         ):
-            _resolve[64](
+            _resolve[workers](
                 x,
                 cache,
                 s0,

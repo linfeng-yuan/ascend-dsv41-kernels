@@ -4,6 +4,8 @@
 
 from dataclasses import dataclass
 
+from .._internal.core_grid import SUPPORTED_AIC
+
 WORLD_SIZE = 8
 TAGGED_GATHER_BASE = 16384
 GREEDY_INBOX_OFFSET = 2621440
@@ -17,15 +19,14 @@ CACHE_LINE_BYTES = 64
 FLAG_ROW_BYTES = WORLD_SIZE * CACHE_LINE_BYTES
 ENGRAM_AG_MAX_COLS = 3200  # Engram Layer 1 & 14 wkv local shard (6, 3200) BF16
 LARGE_AG_AIV_BLOCKS = 64
-LARGE_AG_AIVS_PER_PEER = LARGE_AG_AIV_BLOCKS // WORLD_SIZE
+LARGE_AG_GRIDS = tuple(2 * n for n in SUPPORTED_AIC)
+_MIN_WORKERS = min(LARGE_AG_GRIDS) // WORLD_SIZE
 LARGE_AG_DMA_ELEMENTS = 32  # 64 B aligned
 LARGE_AG_MAX_ROWS = 8
 LARGE_AG_MAX_COLS = 16160
 LARGE_AG_MAX_LOCAL_NUMEL = LARGE_AG_MAX_ROWS * LARGE_AG_MAX_COLS  # 129,280 BF16 = 258,560 B
 LARGE_AG_MAX_COL_CHUNKS = LARGE_AG_MAX_COLS // LARGE_AG_DMA_ELEMENTS
-LARGE_AG_MAX_AIV_COL_ELEMS = (
-    (LARGE_AG_MAX_COL_CHUNKS + LARGE_AG_AIVS_PER_PEER - 1) // LARGE_AG_AIVS_PER_PEER
-) * LARGE_AG_DMA_ELEMENTS
+LARGE_AG_MAX_AIV_COL_ELEMS = ((LARGE_AG_MAX_COL_CHUNKS + _MIN_WORKERS - 1) // _MIN_WORKERS) * LARGE_AG_DMA_ELEMENTS
 PMSG_LL_CHUNK_PAD_BYTES = 128
 PMSG_LL_PER_RANK_BYTES = 32 * 2048  # 65,536 B (fits W4A ZB-LL 32x2048B & W4B P-Msg 4x15488B & W4B ZB-LL 40x1600B)
 PMSG_LL_SLOT_BYTES = WORLD_SIZE * PMSG_LL_PER_RANK_BYTES  # 524,288 B (+32 KB/slot)
@@ -74,6 +75,11 @@ class UbMemConfig:
         for switch in (self.enable_large_ag_2d, self.enable_engram_ag_2d, self.enable_zb_ag):
             if type(switch) is not bool:
                 raise TypeError("AllGather feature switches must be bool")
+
+
+def large_ag_blocks(vector_quota: int) -> int:
+    """Return a supported number of resident workers or zero when unavailable."""
+    return max((n for n in LARGE_AG_GRIDS if n <= vector_quota), default=0)
 
 
 def slot_index(epoch: int) -> int:

@@ -4,6 +4,7 @@
 import torch
 
 from .._internal.checks import check_device, check_tensor
+from .._internal.core_grid import VOCAB_TILES, CoreGrid, stream_grid
 from .._internal.programs import device_program
 from ..comm import UbMemWindowContext
 
@@ -21,7 +22,7 @@ def pack_lmhead(weight: torch.Tensor) -> torch.Tensor:
 
 
 @device_program
-def _compile(rows, *, publish=False, pause=8):
+def _compile(rows, grid: CoreGrid, *, publish=False, pause=8):
     import cannbotdsl as d
     from cannbotdsl import Buffer, MemLoc, Tensor, copy_options, get_block_idx, host, kernel, mem_copy
     from cannbotdsl import dtypes as dt
@@ -37,6 +38,7 @@ def _compile(rows, *, publish=False, pause=8):
         from ..comm.ubmem_dsl import _counter, _large_ag_2d_kernel
 
     # Match the original AG's nonallocating window stores for remote readers.
+    num_aic, num_aiv = grid.num_aic, grid.num_aiv
     store_policy = 4 if publish else 0
 
     @kernel
@@ -56,11 +58,11 @@ def _compile(rows, *, publish=False, pause=8):
         bx = RingBuffer(MemLoc.L0B, dt.bfloat16, make_layout((128, 128)), depth=2)
         acc = Buffer(MemLoc.L0C, dt.float32, make_layout((16, 128)))
         mem_copy(a[:rows, None], x)
-        for ti in d.range(4):
-            col = (ti * 32 + core) * 128
+        for tile in d.range(core, VOCAB_TILES, num_aic):
+            col = tile * 128
             y = from_tensor(acc, dt.float32, make_layout((16, 128)))
             for p in d.range(20):
-                block = (ti * 32 + core) * 20 + p
+                block = tile * 20 + p
                 src = from_tensor(w, dt.bfloat16, make_layout((32768,)), offset=block * 65536, data_format="nd")
                 mem_copy(
                     from_tensor(b.next_write(), dt.bfloat16, make_layout((32768,)), data_format="nd"),
@@ -92,9 +94,11 @@ def _compile(rows, *, publish=False, pause=8):
 
         @host
         def project_pull(x: Tensor, w: Tensor, window: Tensor, out: Tensor, rank: dt.uint64):
-            _r18_vocab32[32](x, w, window)
+            _r18_vocab32[num_aic](x, w, window)
             # The first argument is unused for a prepublished shard.
-            _large_ag_2d_kernel[64](window, out, window, rank, dt.int64(rows), dt.int64(16160), False, True, pause)
+            _large_ag_2d_kernel[num_aiv](
+                window, out, window, rank, dt.int64(rows), dt.int64(16160), False, True, pause, num_aiv
+            )
 
         return d.compile(
             project_pull,
@@ -107,7 +111,7 @@ def _compile(rows, *, publish=False, pause=8):
 
     @host
     def project(x: Tensor, w: Tensor, out: Tensor):
-        _r18_vocab32[32](x, w, out)
+        _r18_vocab32[num_aic](x, w, out)
 
     return d.compile(
         project,
@@ -170,12 +174,13 @@ def run_tp8_lmhead(
             group_sizes=[1, 1, 32],
         ), None
     check_tensor(weight, (16384 * 5120,), torch.bfloat16)
+    grid = stream_grid(torch.npu.current_stream())
     if ubmem_ctx is not None:
         if not ubmem_ctx.config.enable_large_ag_2d:
             raise ValueError("Fused full vocabulary logits require large 2D gather")
-        program = _compile(rows, publish=True, pause=ubmem_ctx.config.poll_pause_cycles)
+        program = _compile(rows, grid, publish=True, pause=ubmem_ctx.config.poll_pause_cycles)
         out = x.new_empty((rows, 129280))
-        ubmem_ctx.prepare_launch(x, aic=32)
+        ubmem_ctx.prepare_launch(x, aic=grid.num_aic, aiv=grid.num_aiv)
         program(x, weight, ubmem_ctx.window, out.view(-1), ubmem_ctx.rank)
         return out, None
     out = x.new_empty((rows, 16160))
@@ -183,7 +188,7 @@ def run_tp8_lmhead(
         from .lmhead_greedy import compile_greedy
 
         pairs = x.new_empty((1, 96), dtype=torch.float32)
-        compile_greedy()(x, weight, out, pairs.view(-1))
+        compile_greedy(grid)(x, weight, out, pairs.view(-1))
         return out, pairs
-    _compile(rows)(x, weight, out)
+    _compile(rows, grid)(x, weight, out)
     return out, None

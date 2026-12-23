@@ -5,21 +5,18 @@ Executes a consecutive chain of N fused TP8 decoder layers inside a single NPU
 kernel launch using a compact GM int64 pointer descriptor table. Peels layer 0
 cleanly before ``for layer in dsl.range(1, n_layers):`` so every stage keeps
 exact straight-line on-chip rewind epochs matching single-layer ``compose.py``.
-While AIVs run Layer L's W4B tail (Push-40 AllReduce + MegaMHC + RMSNorm +
-MXFP8 quant, ~10 us), all 32 otherwise-idle AICs prefetch 100% of Layer L+1's
-QKV_a weights (9.17 MiB) and scales into L1 offset 0, eliminating cold HBM
-stalls at every internal boundary with 0-ULP bit-exact parity.
+During W4B each active owner prefetches the requested number of QKV chunks
+for the next layer. Additional stripes on a 28/56 stream refill the same L1
+space after its first consumer has retired.
 """
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import cache
-from typing import TYPE_CHECKING
 
-from .._internal.sync_contract import FLAG_13, MLA_FRONT_ARRIVE, W4B_P8_SYNC
+from .._internal.ascendc import program
+from .._internal.core_grid import TRACK_F_GRID, TRACK_OWNERS, CoreGrid, stream_grid
+from .._internal.sync_contract import GROUP_NEXT_QKV, MLA_FRONT_ARRIVE, W4B_P8_SYNC
 from .spec import BackEndKind, FrontEndKind, FusedLayerSpec
-
-if TYPE_CHECKING:
-    from ..comm import UbMemWindowContext
 
 # Per-layer GM int64 descriptor table columns (34 pointers per layer = 272 B/layer).
 DESC_WQKV = 0
@@ -72,12 +69,7 @@ class FusedGroupSpec:
         s = self.layer_spec
         if self.qkv_preload_chunks not in (4, 5):
             raise ValueError(f"Unsupported qkv_preload_chunks={self.qkv_preload_chunks}")
-        valid_target = (
-            s.num_tokens == 6
-            and not s.swa_only
-            and s.projection_stride == 6
-            and s.w4b_gsf_stride == 6
-        )
+        valid_target = s.num_tokens == 6 and not s.swa_only and s.projection_stride == 6 and s.w4b_gsf_stride == 6
         valid_draft = (
             s.num_tokens == 5
             and s.swa_only
@@ -95,7 +87,39 @@ class FusedGroupSpec:
 
 
 @cache
-def compile_fused_decode_group(group_spec: FusedGroupSpec):
+def track_f_variants() -> dict[FusedGroupSpec, str]:
+    target = FusedLayerSpec(6, FrontEndKind.R21_MLA, BackEndKind.W4A_N1_FULL, swa_only=False)
+    draft = FusedLayerSpec(
+        5,
+        FrontEndKind.R21_MLA,
+        BackEndKind.W4A_N1_FULL,
+        swa_only=True,
+        quant_mode=0,
+        projection_stride=32,
+        w4b_gsf_stride=32,
+    )
+    return {
+        FusedGroupSpec(target): "track_f_head",
+        FusedGroupSpec(target, tail_boundary_moe=True): "track_f_tail",
+        FusedGroupSpec(draft, head_mla_only=False, tail_boundary_moe=True): "track_f_draft",
+    }
+
+
+def compile_fused_decode_group(group_spec: FusedGroupSpec, grid: CoreGrid | None = None):
+    """Dispatch only exact, fully matched specializations to the standalone library."""
+    import torch
+
+    grid = stream_grid(torch.npu.current_stream(), grid)
+    name = track_f_variants().get(group_spec)
+    if name is not None:
+        fn = program(name, grid)
+        if fn is not None:
+            return fn
+    return _compile_group_dsl(group_spec, grid)
+
+
+@cache
+def _compile_group_dsl(group_spec: FusedGroupSpec, grid: CoreGrid = TRACK_F_GRID):
     """Compile one persistent multi-layer device kernel for arbitrary N >= 1 layers."""
     import cannbotdsl as dsl
     from cannbotdsl import (
@@ -112,7 +136,6 @@ def compile_fused_decode_group(group_spec: FusedGroupSpec):
         is_aiv,
         kernel,
         mem_copy,
-        scalar,
     )
     from cannbotdsl import dtypes as dt
     from cannbotdsl.lang.constexpr import range_constexpr
@@ -120,7 +143,6 @@ def compile_fused_decode_group(group_spec: FusedGroupSpec):
     from cannbotdsl.ops.sync import (
         BlockSync,
         cube_pipe_barrier,
-        cube_sync_all,
         global_sync_all,
         onchip_rewind,
         vec_pipe_barrier,
@@ -151,6 +173,7 @@ def compile_fused_decode_group(group_spec: FusedGroupSpec):
     from .w4a import build_w4a_stage, w4a_tensor_specs
     from .w4b import build_w4b_stage
 
+    resident_aic = grid.num_aic
     spec = group_spec.layer_spec
     head_mla_only = group_spec.head_mla_only
     preload_chunks = group_spec.qkv_preload_chunks
@@ -161,12 +184,14 @@ def compile_fused_decode_group(group_spec: FusedGroupSpec):
     addr_mode = "compact32" if has_cmp else "swa32"
     experts = DSPARK_EXPERTS if rows == 5 else TARGET_EXPERTS
 
-    proj_pre = build_r21_projection_stage(rows, spec.projection_stride, has_cmp, preloaded_qkv_chunks=preload_chunks)
+    proj_pre = build_r21_projection_stage(
+        rows, spec.projection_stride, has_cmp, preloaded_qkv_chunks=preload_chunks, grid=grid
+    )
     mla_body = build_mla_decode_stage(has_cmp, addr_mode, wait_front_event=True)
-    w4a = build_w4a_stage(spec, after_mla=True)
-    fp4 = build_fp4_moe_stage(spec)
-    w4b = build_w4b_stage(spec)
-    w4b_tail = build_w4b_stage(replace(spec, w4b_mhc_mode=-1)) if tail_boundary_moe else None
+    w4a = build_w4a_stage(spec, after_mla=True, grid=grid)
+    fp4 = build_fp4_moe_stage(spec, grid=grid)
+    w4b = build_w4b_stage(spec, grid=grid)
+    w4b_tail = build_w4b_stage(spec, boundary_moe=True, grid=grid) if tail_boundary_moe else None
 
     w4a_specs = w4a_tensor_specs(spec)
     w4b_specs = _w4b_tensor_specs(spec)
@@ -333,18 +358,19 @@ def compile_fused_decode_group(group_spec: FusedGroupSpec):
         pre_a = Buffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((1024, 32)), data_format="nz")
         pre_s = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((128, 32)), data_format="nz")
         if is_aic():
-            mem_copy(
-                pre_a,
-                tile_slice(wa_l.reshape(4096, 1024), (1024, 32), (0, core)),
-                options=copy_options(l2_cache_ctl=4),
-            )
-            scale_tile = (
-                sa_l.view(dtype=dt.float8_e8m0)
-                .reshape(64, 1024, 2)[0:64, core * 32 : (core + 1) * 32, 0:2]
-                .permute(0, 2, 1)
-                .flatten(0, 1)
-            )
-            mem_copy(pre_s, scale_tile, options=copy_options(l2_cache_ctl=4))
+            if core < TRACK_OWNERS:
+                mem_copy(
+                    pre_a,
+                    tile_slice(wa_l.reshape(4096, 1024), (1024, 32), (0, core)),
+                    options=copy_options(l2_cache_ctl=4),
+                )
+                scale_tile = (
+                    sa_l.view(dtype=dt.float8_e8m0)
+                    .reshape(64, 1024, 2)[0:64, core * 32 : (core + 1) * 32, 0:2]
+                    .permute(0, 2, 1)
+                    .flatten(0, 1)
+                )
+                mem_copy(pre_s, scale_tile, options=copy_options(l2_cache_ctl=4))
 
         mla_q_addr = p_query_ptr
         if dsl.const_expr(head_mla_only):
@@ -423,21 +449,24 @@ def compile_fused_decode_group(group_spec: FusedGroupSpec):
                     neps2, heps2, spec.w4b_mhc_mode,
                 )
                 if is_aic():
-                    b1_pre = Buffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((preload_chunks, 112, 512)))
-                    sb1_pre = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((80, 112)))
-                    w_n = dt.int64(desc_gm[layer + 1, DESC_WQKV])
-                    ws_n = dt.int64(desc_gm[layer + 1, DESC_WQKV_SF])
-                    mem_copy(
-                        sb1_pre.permute(1, 0),
-                        _gm_1d(ws_n + core * 112 * 80, 112 * 80, dt.float8_e8m0).reshape(112, 80),
-                        options=copy_options(l2_cache_ctl=4),
-                    )
-                    for kc in range_constexpr(preload_chunks):
+                    if core < TRACK_OWNERS:
+                        b1_pre = Buffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((preload_chunks, 112, 512)))
+                        sb1_pre = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((80, 112)))
+                        w_n = dt.int64(desc_gm[layer + 1, DESC_WQKV])
+                        ws_n = dt.int64(desc_gm[layer + 1, DESC_WQKV_SF])
                         mem_copy(
-                            from_tensor(b1_pre, dt.uint8, make_layout((112 * 512,)), offset=kc * 112 * 512, data_format="nd"),
-                            _gm_1d(w_n + (core * 5 + kc) * 112 * 512, 112 * 512, dt.uint8),
+                            sb1_pre.permute(1, 0),
+                            _gm_1d(ws_n + core * 112 * 80, 112 * 80, dt.float8_e8m0).reshape(112, 80),
                             options=copy_options(l2_cache_ctl=4),
                         )
+                        for kc in range_constexpr(preload_chunks):
+                            mem_copy(
+                                from_tensor(
+                                    b1_pre, dt.uint8, make_layout((112 * 512,)), offset=kc * 112 * 512, data_format="nd"
+                                ),
+                                _gm_1d(w_n + (core * 5 + kc) * 112 * 512, 112 * 512, dt.uint8),
+                                options=copy_options(l2_cache_ctl=4),
+                            )
             else:
                 w4b_tail(
                     part24, shared, moe_out, n1_prob, n1_mult, win, rank,
@@ -453,22 +482,25 @@ def compile_fused_decode_group(group_spec: FusedGroupSpec):
                 neps2, heps2, spec.w4b_mhc_mode,
             )
             if is_aic():
-                if layer + 1 < n_layers:
-                    b1_pre = Buffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((preload_chunks, 112, 512)))
-                    sb1_pre = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((80, 112)))
-                    w_n = dt.int64(desc_gm[layer + 1, DESC_WQKV])
-                    ws_n = dt.int64(desc_gm[layer + 1, DESC_WQKV_SF])
-                    mem_copy(
-                        sb1_pre.permute(1, 0),
-                        _gm_1d(ws_n + core * 112 * 80, 112 * 80, dt.float8_e8m0).reshape(112, 80),
-                        options=copy_options(l2_cache_ctl=4),
-                    )
-                    for kc in range_constexpr(preload_chunks):
+                if core < TRACK_OWNERS:
+                    if layer + 1 < n_layers:
+                        b1_pre = Buffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((preload_chunks, 112, 512)))
+                        sb1_pre = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((80, 112)))
+                        w_n = dt.int64(desc_gm[layer + 1, DESC_WQKV])
+                        ws_n = dt.int64(desc_gm[layer + 1, DESC_WQKV_SF])
                         mem_copy(
-                            from_tensor(b1_pre, dt.uint8, make_layout((112 * 512,)), offset=kc * 112 * 512, data_format="nd"),
-                            _gm_1d(w_n + (core * 5 + kc) * 112 * 512, 112 * 512, dt.uint8),
+                            sb1_pre.permute(1, 0),
+                            _gm_1d(ws_n + core * 112 * 80, 112 * 80, dt.float8_e8m0).reshape(112, 80),
                             options=copy_options(l2_cache_ctl=4),
                         )
+                        for kc in range_constexpr(preload_chunks):
+                            mem_copy(
+                                from_tensor(
+                                    b1_pre, dt.uint8, make_layout((112 * 512,)), offset=kc * 112 * 512, data_format="nd"
+                                ),
+                                _gm_1d(w_n + (core * 5 + kc) * 112 * 512, 112 * 512, dt.uint8),
+                                options=copy_options(l2_cache_ctl=4),
+                            )
         global_sync_all()
         onchip_rewind(reset_sync_id=True)
 
@@ -495,26 +527,29 @@ def compile_fused_decode_group(group_spec: FusedGroupSpec):
         out_res_ptr: dt.int64, head_query_ptr: dt.int64, p_query_ptr: dt.int64,
     ):
         core = dt.int64(get_block_idx())
-        s_next_qkv = BlockSync("all_vec_to_cube", flag_id=FLAG_13)
+        s_next_qkv = BlockSync("all_vec_to_cube", flag_id=GROUP_NEXT_QKV)
 
         # If head_mla_only=False, prefetch Layer 0's QKV_a into L1 offset 0 once before entering the loop.
         if dsl.const_expr(not head_mla_only):
             if is_aic():
-                b1_pre0 = Buffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((preload_chunks, 112, 512)))
-                sb1_pre0 = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((80, 112)))
-                w_0 = dt.int64(desc_gm[dt.int64(0), DESC_WQKV])
-                ws_0 = dt.int64(desc_gm[dt.int64(0), DESC_WQKV_SF])
-                mem_copy(
-                    sb1_pre0.permute(1, 0),
-                    _gm_1d(ws_0 + core * 112 * 80, 112 * 80, dt.float8_e8m0).reshape(112, 80),
-                    options=copy_options(l2_cache_ctl=4),
-                )
-                for kc in range_constexpr(preload_chunks):
+                if core < TRACK_OWNERS:
+                    b1_pre0 = Buffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((preload_chunks, 112, 512)))
+                    sb1_pre0 = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((80, 112)))
+                    w_0 = dt.int64(desc_gm[dt.int64(0), DESC_WQKV])
+                    ws_0 = dt.int64(desc_gm[dt.int64(0), DESC_WQKV_SF])
                     mem_copy(
-                        from_tensor(b1_pre0, dt.uint8, make_layout((112 * 512,)), offset=kc * 112 * 512, data_format="nd"),
-                        _gm_1d(w_0 + (core * 5 + kc) * 112 * 512, 112 * 512, dt.uint8),
+                        sb1_pre0.permute(1, 0),
+                        _gm_1d(ws_0 + core * 112 * 80, 112 * 80, dt.float8_e8m0).reshape(112, 80),
                         options=copy_options(l2_cache_ctl=4),
                     )
+                    for kc in range_constexpr(preload_chunks):
+                        mem_copy(
+                            from_tensor(
+                                b1_pre0, dt.uint8, make_layout((112 * 512,)), offset=kc * 112 * 512, data_format="nd"
+                            ),
+                            _gm_1d(w_0 + (core * 5 + kc) * 112 * 512, 112 * 512, dt.uint8),
+                            options=copy_options(l2_cache_ctl=4),
+                        )
             global_sync_all()
             onchip_rewind(reset_sync_id=True)
 
@@ -557,7 +592,7 @@ def compile_fused_decode_group(group_spec: FusedGroupSpec):
         head_res_in_ptr: dt.int64, res_ping_ptr: dt.int64, res_pong_ptr: dt.int64,
         out_res_ptr: dt.int64, head_query_ptr: dt.int64, p_query_ptr: dt.int64,
     ):
-        decode_group_kernel[32](
+        decode_group_kernel[resident_aic](
             o_gm, cos_gm, sin_gm, xf, xs, mid, mf, ms, win, rank,
             pre, post, comb, mhc_scr, nres, npre, npost, ncomb,
             ybf, yfp8, ysf, neps, heps, n1_img, n1_mult, n1_logits, n1_ids,

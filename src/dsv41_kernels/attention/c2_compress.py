@@ -5,6 +5,7 @@ from functools import cache
 
 import torch
 
+from .._internal.core_grid import TRACK_F_GRID, stream_grid
 from .._internal.sync_contract import STANDALONE_COMPRESS_PROJECTION_READY
 
 
@@ -731,4 +732,5 @@ def run_c2_compress(
     """Compress six rows of one request into the caller's C2 latent and ring state."""
     if hidden.shape != (6, 5120) or ring.ndim != 2 or ring.shape[0] % 32:
         raise ValueError("Expected six hidden rows and a 32-row-aligned C2 state ring")
+    stream_grid(torch.npu.current_stream(), TRACK_F_GRID)
     compile_c2_compress(6, ring.shape[0] // 32)(hidden, weight, projected, gamma, metadata, ring, out, eps)

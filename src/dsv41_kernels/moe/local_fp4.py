@@ -4,6 +4,7 @@
 import triton
 import triton.language as tl
 
+from .._internal.core_grid import TRACK_F_GRID, CoreGrid
 from .._internal.programs import device_program
 from .._internal.sync_contract import W4B_STANDALONE_C2V, W4B_STANDALONE_P8_SYNC
 from .config import FP4MoEConfig
@@ -25,7 +26,7 @@ from .fp4_moe import (
 
 
 @device_program
-def compile_local_fp4(config: FP4MoEConfig, *, draft: bool, batched: bool):
+def compile_local_fp4(config: FP4MoEConfig, *, draft: bool, batched: bool, grid: CoreGrid = TRACK_F_GRID):
     """Submit padded six-row groups as one DSL host call. The stream orders full kernel launches."""
     import cannbotdsl as d
     from cannbotdsl import (
@@ -49,12 +50,13 @@ def compile_local_fp4(config: FP4MoEConfig, *, draft: bool, batched: bool):
     from cannbotdsl.ops.sync import BlockSync, onchip_rewind
     from cannbotdsl.tensor import from_tensor, make_layout
 
+    resident_aic, resident_aiv = grid.num_aic, grid.num_aiv
     slices = config.slices
     tokens, routes, experts = (
         (DSPARK_TOKENS, DSPARK_ROUTES, DSPARK_EXPERTS) if draft else (TARGET_TOKENS, TARGET_ROUTES, TARGET_EXPERTS)
     )
     groups = d.Dim("groups", min=2, max=342) if batched else 1
-    fp4_body = build_fp4_moe_body(config, draft=draft, routed_only=True)
+    fp4_body = build_fp4_moe_body(config, draft=draft, routed_only=True, grid=grid)
     ts = d.TensorSpec
     base_specs = [
         ts((groups, routes), dt.int64),
@@ -85,9 +87,9 @@ def compile_local_fp4(config: FP4MoEConfig, *, draft: bool, batched: bool):
             p_sync.arrive(PIPE.MTE3)
             p_sync.wait(PIPE.S)
             aiv = dt.int64(get_block_idx()) * 2 + dt.int64(get_subblock_id())
-            if aiv < tokens * 10:
-                tok = aiv // 10
-                c512 = aiv % 10
+            for job in d.range(aiv, tokens * 10, resident_aiv):
+                tok = job // 10
+                c512 = job % 10
                 col = c512 * 512
                 p4_ub = Buffer(MemLoc.UB, dt.bfloat16, make_layout((4, 512)))
                 o_ub = Buffer(MemLoc.UB, dt.bfloat16, make_layout((512,)))
@@ -122,6 +124,7 @@ def compile_local_fp4(config: FP4MoEConfig, *, draft: bool, batched: bool):
                     reg.vmem_bar(mode="vst_vld")
                 vec_pipe_barrier(PIPE.ALL)
                 mem_copy(from_tensor(out, dt.bfloat16, make_layout((512,)), offset=(tok * H + col) * 2), o_ub)
+                vec_pipe_barrier(PIPE.MTE3)
         onchip_rewind()
 
     @kernel(schedmode=1)
@@ -206,7 +209,7 @@ def compile_local_fp4(config: FP4MoEConfig, *, draft: bool, batched: bool):
         multiplier: dt.float32,
     ):
         for group in d.range(ids.shape[0]):
-            local_group[32](
+            local_group[resident_aic](
                 ids,
                 x_fp4,
                 sx_fp4,

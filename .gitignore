@@ -3,6 +3,8 @@ __pycache__/
 *$py.class
 dist/
 build/
+ascendc/*.so
+src/dsv41_kernels/*.so
 *.egg-info/
 .pytest_cache/
 .mypy_cache/

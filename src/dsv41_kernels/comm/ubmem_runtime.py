@@ -40,6 +40,7 @@ from .config import (
     WINDOW_BYTES,
     WORLD_SIZE,
     UbMemConfig,
+    large_ag_blocks,
 )
 
 if TYPE_CHECKING:
@@ -144,7 +145,7 @@ def _can_gather_2d(rows: int, cols: int, config: UbMemConfig) -> bool:
     )
 
 
-def _agree(group: dist.ProcessGroup, device: torch.device, config: UbMemConfig, ready: bool) -> bool:
+def _agree(group: dist.ProcessGroup, device: torch.device, config: UbMemConfig, ready: bool, blocks: int) -> bool:
     """Agree on capability, host and wire protocol before connecting any links."""
     import socket
 
@@ -154,6 +155,7 @@ def _agree(group: dist.ProcessGroup, device: torch.device, config: UbMemConfig, 
     host = socket.gethostname().encode("utf-8")
     flags = [
         int(ready),
+        blocks,
         config.poll_pause_cycles,
         int(config.enable_large_ag_2d),
         int(config.enable_engram_ag_2d),
@@ -196,6 +198,7 @@ class UbMemWindowContext:
         if cpu_group is not None and dist.get_world_size(cpu_group) != WORLD_SIZE:
             raise ValueError("The control group must cover the same TP8 ranks")
         ready = False
+        blocks = 0
         domain = None
         try:
             from . import ubmem_dsl as runtime
@@ -204,32 +207,39 @@ class UbMemWindowContext:
                 raise ValueError("Expected TP-local rank")
             name = hccl_group_name(device_group, rank_in_group)
             domain = runtime.comm.get_comm_by_name(name)
-            required = LARGE_AG_AIV_BLOCKS if config.enable_large_ag_2d or config.enable_engram_ag_2d else AIV_BLOCKS
+            vectors = torch.npu.get_stream_limit(torch.npu.current_stream())["vector_core_num"]
+            blocks = large_ag_blocks(vectors) if config.enable_large_ag_2d or config.enable_engram_ag_2d else AIV_BLOCKS
             ready = (domain.get_rank_id(), domain.get_rank_size()) == (
                 rank_in_group,
                 WORLD_SIZE,
-            ) and runtime.dsl.get_platform_info().vector_core_num >= required
+            ) and 0 < blocks <= vectors
         except (ImportError, OSError, AttributeError, RuntimeError, ValueError) as exc:
             logger.warning("UbMem unavailable on rank %d: %s", rank_in_group, exc)
         supported = (
-            _agree(cpu_group, torch.device("cpu"), config, ready)
+            _agree(cpu_group, torch.device("cpu"), config, ready, blocks)
             if cpu_group is not None
-            else _agree(device_group, device, config, ready)
+            else _agree(device_group, device, config, ready, blocks)
         )
         if not supported:
             logger.warning("TP8 ranks lack a common UbMem configuration, host or core quota")
             return None
-        return cls(device_group, domain, rank_in_group, device, config)
+        return cls(device_group, domain, rank_in_group, device, config, blocks)
 
     def __init__(
-        self, group: dist.ProcessGroup, domain: object, rank: int, device: torch.device, config: UbMemConfig
+        self,
+        group: dist.ProcessGroup,
+        domain: object,
+        rank: int,
+        device: torch.device,
+        config: UbMemConfig,
+        blocks: int,
     ) -> None:
         from . import ubmem_dsl as runtime
 
         self.config = config
         self._device = device
         self._rank = rank
-        self._platform_info = runtime.dsl.get_platform_info
+        self._gather_blocks = blocks
         self._closed = False
         self._connections = []
         self._programs = ExitStack()
@@ -240,12 +250,16 @@ class UbMemWindowContext:
             self._program = self._own(runtime.compile_all_reduce(poll_pause_cycles=pause))
             self._gather_program = self._own(runtime.compile_all_gather(poll_pause_cycles=pause))
             if config.enable_large_ag_2d or config.enable_engram_ag_2d:
-                self._large_ag_2d_program = self._own(runtime.compile_large_all_gather_2d(poll_pause_cycles=pause))
+                self._large_ag_2d_program = self._own(
+                    runtime.compile_large_all_gather_2d(poll_pause_cycles=pause, blocks=blocks)
+                )
                 if config.enable_zb_ag:
-                    self._zb_ag_2d_program = self._own(runtime.compile_zb_all_gather_2d(poll_pause_cycles=pause))
+                    self._zb_ag_2d_program = self._own(
+                        runtime.compile_zb_all_gather_2d(poll_pause_cycles=pause, blocks=blocks)
+                    )
                 else:
                     self._strided_ag_2d_program = self._own(
-                        runtime.compile_large_all_gather_2d(strided=True, poll_pause_cycles=pause)
+                        runtime.compile_large_all_gather_2d(strided=True, poll_pause_cycles=pause, blocks=blocks)
                     )
             self._window = self._register(group, domain, runtime)
             self._warmup(group)
@@ -423,25 +437,31 @@ class UbMemWindowContext:
         return (
             self._on_current_device(tensor)
             and is_eligible(tensor, WORLD_SIZE)
-            and self._platform_info().vector_core_num >= AIV_BLOCKS
+            and self._platform_info()["vector_core_num"] >= AIV_BLOCKS
         )
 
     def can_all_gather(self, tensor: torch.Tensor, dim: int = -1) -> bool:
-        """Check all_gather_dim, including the 64-AIV BF16 path, without launching work."""
+        """Check all_gather_dim, including the negotiated BF16 grid, without launching work."""
         if dim < 0:
             dim += tensor.ndim
         if not 0 <= dim < tensor.ndim or not self._on_current_device(tensor):
             return False
         return self._use_2d_gather(tensor, dim) or (
-            is_all_gather_eligible(tensor, WORLD_SIZE) and self._platform_info().vector_core_num >= AIV_BLOCKS
+            is_all_gather_eligible(tensor, WORLD_SIZE) and self._platform_info()["vector_core_num"] >= AIV_BLOCKS
         )
 
-    def prepare_launch(self, tensor: torch.Tensor, *, aiv: int = 64, aic: int = 0) -> None:
+    @staticmethod
+    def _platform_info():
+        import torch
+
+        return torch.npu.get_stream_limit(torch.npu.current_stream())
+
+    def prepare_launch(self, tensor: torch.Tensor, *, aiv: int = LARGE_AG_AIV_BLOCKS, aic: int = 0) -> None:
         """Validate placement and current stream quota, then consume the producer fence."""
         if not self._on_current_device(tensor):
             raise RuntimeError("Expected the live UbMem context on the current device")
         quota = self._platform_info()
-        if quota.vector_core_num < aiv or (aic and quota.cube_core_num < aic):
+        if quota["vector_core_num"] < aiv or (aic and quota["cube_core_num"] < aic):
             raise RuntimeError("Insufficient resident cores for the collective barrier")
         wait_for_ubmem_producer()
 
@@ -489,7 +509,7 @@ class UbMemWindowContext:
             and (tensor.ndim == 2 or tensor.shape[1:] == (3, 256))
             and tensor.shape[0] > 0
             and _can_gather_2d(tensor.shape[0], tensor.numel() // tensor.shape[0], self.config)
-            and self._platform_info().vector_core_num >= LARGE_AG_AIV_BLOCKS
+            and self._platform_info()["vector_core_num"] >= self._gather_blocks
         )
 
     def all_gather_dim(self, tensor: torch.Tensor, dim: int = -1) -> torch.Tensor:
@@ -525,7 +545,7 @@ class UbMemWindowContext:
         return gathered.permute(perm).reshape(out_shape)
 
     def all_gather_last_dim_2d(self, tensor: torch.Tensor) -> torch.Tensor:
-        """Gather contiguous BF16 [rows, cols] to [rows, 8*cols] on a 64-AIV stream."""
+        """Gather contiguous BF16 [rows, cols] to [rows, 8*cols] on the agreed TP8 grid."""
         import torch
 
         if self._large_ag_2d_program is None:
@@ -538,7 +558,7 @@ class UbMemWindowContext:
         ):
             raise ValueError("Unsupported TP8 2D gather layout")
         rows, cols = tensor.shape
-        self.prepare_launch(tensor)
+        self.prepare_launch(tensor, aiv=self._gather_blocks)
         out = torch.empty((rows, WORLD_SIZE * cols), dtype=tensor.dtype, device=tensor.device)
         # Keep the existing wide-vocabulary pipeline. Only the narrow transfers
         # benefit from packing a peer's rows into a single DMA instruction.

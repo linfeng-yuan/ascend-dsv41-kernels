@@ -4,12 +4,13 @@
 from collections.abc import Callable
 from typing import Any
 
+from .._internal.core_grid import VOCAB_TILES, CoreGrid
 from .._internal.programs import device_program
 from .._internal.sync_contract import LMHEAD_GREEDY_STRIPES
 
 
 @device_program
-def compile_greedy() -> Callable[..., Any]:
+def compile_greedy(grid: CoreGrid) -> Callable[..., Any]:
     """Compile one TP8 local BF16 [6,5120] projection with 48 FP32 winner pairs."""
     import cannbotdsl as d
     from cannbotdsl import (
@@ -39,6 +40,8 @@ def compile_greedy() -> Callable[..., Any]:
     from cannbotdsl.tensor import from_tensor, make_layout, tile_slice
 
     rows = 6
+    num_aic = grid.num_aic
+    waves = grid.vocab_waves
 
     @jit
     def _reduce(out, stats, aiv):
@@ -89,40 +92,50 @@ def compile_greedy() -> Callable[..., Any]:
             bx = RingBuffer(MemLoc.L0B, dt.bfloat16, make_layout((128, 128)), depth=2)
             acc = Buffer(MemLoc.L0C, dt.float32, make_layout((16, 128)))
             mem_copy(a[:rows, None], x)
-            for ti in range_constexpr(4):
-                col = (ti * 32 + core) * 128
-                y = from_tensor(acc, dt.float32, make_layout((16, 128)))
-                for p in d.range(20):
-                    block = (ti * 32 + core) * 20 + p
-                    src = from_tensor(w, dt.bfloat16, make_layout((32768,)), offset=block * 65536, data_format="nd")
-                    mem_copy(
-                        from_tensor(b.next_write(), dt.bfloat16, make_layout((32768,)), data_format="nd"),
-                        src,
-                        options=copy_options(l2_cache_ctl=4),
-                    )
-                    weight = b.next_read()
-                    for j in d.range(2, unroll=2):
-                        i = p * 2 + j
-                        left, right = ax.next_write(), bx.next_write()
-                        mem_copy(left, tile_slice(a, (16, 128), (0, i)))
-                        mem_copy(right, tile_slice(weight, (128, 128), (0, j)))
-                        y = matmul(y, left, right, init=(i == 0), unit_flag=dt.int32(3 if i == 39 else 2))
-                if col + 128 <= 16160:
-                    mem_copy(out[:rows, col : col + 128], y[:rows, None], options=copy_options(unit_flag=3))
-                else:
-                    if col < 16160:
-                        mem_copy(out[:rows, col : col + 32], y[:rows, :32], options=copy_options(unit_flag=3))
-                d.BlockSync("all_cube_to_vec", flag_id=LMHEAD_GREEDY_STRIPES[ti]).arrive(PIPE.FIXPIPE)
+            for ti in range_constexpr(waves):
+                tile = ti * num_aic + core
+                if d.const_expr(ti + 1 < waves or num_aic == 32) or tile < VOCAB_TILES:
+                    col = tile * 128
+                    y = from_tensor(acc, dt.float32, make_layout((16, 128)))
+                    for p in d.range(20):
+                        block = tile * 20 + p
+                        src = from_tensor(w, dt.bfloat16, make_layout((32768,)), offset=block * 65536, data_format="nd")
+                        mem_copy(
+                            from_tensor(b.next_write(), dt.bfloat16, make_layout((32768,)), data_format="nd"),
+                            src,
+                            options=copy_options(l2_cache_ctl=4),
+                        )
+                        weight = b.next_read()
+                        for j in d.range(2, unroll=2):
+                            i = p * 2 + j
+                            left, right = ax.next_write(), bx.next_write()
+                            mem_copy(left, tile_slice(a, (16, 128), (0, i)))
+                            mem_copy(right, tile_slice(weight, (128, 128), (0, j)))
+                            y = matmul(y, left, right, init=(i == 0), unit_flag=dt.int32(3 if i == 39 else 2))
+                    if col + 128 <= 16160:
+                        mem_copy(out[:rows, col : col + 128], y[:rows, None], options=copy_options(unit_flag=3))
+                    else:
+                        if col < 16160:
+                            mem_copy(out[:rows, col : col + 32], y[:rows, :32], options=copy_options(unit_flag=3))
+                if d.const_expr(num_aic == 32):
+                    d.BlockSync("all_cube_to_vec", flag_id=LMHEAD_GREEDY_STRIPES[ti]).arrive(PIPE.FIXPIPE)
+            if d.const_expr(num_aic != 32):
+                d.BlockSync("all_cube_to_vec", flag_id=LMHEAD_GREEDY_STRIPES[0]).arrive(PIPE.FIXPIPE)
         if is_aiv():
             aiv = core * 2 + dt.int64(get_subblock_id())
-            for ti in range_constexpr(4):
-                d.BlockSync("all_cube_to_vec", flag_id=LMHEAD_GREEDY_STRIPES[ti]).wait(PIPE.MTE2)
-                if aiv < rows * 8 and (aiv % 8) // 2 == ti:
+            if d.const_expr(num_aic == 32):
+                for ti in range_constexpr(4):
+                    d.BlockSync("all_cube_to_vec", flag_id=LMHEAD_GREEDY_STRIPES[ti]).wait(PIPE.MTE2)
+                    if aiv < rows * 8 and (aiv % 8) // 2 == ti:
+                        _reduce(out, stats, aiv)
+            else:
+                d.BlockSync("all_cube_to_vec", flag_id=LMHEAD_GREEDY_STRIPES[0]).wait(PIPE.MTE2)
+                if aiv < rows * 8:
                     _reduce(out, stats, aiv)
 
     @host
     def launch(x: Tensor, w: Tensor, shard: Tensor, pairs: Tensor):
-        _head_stats[32](x, w, shard, pairs)
+        _head_stats[num_aic](x, w, shard, pairs)
 
     return d.compile(
         launch,

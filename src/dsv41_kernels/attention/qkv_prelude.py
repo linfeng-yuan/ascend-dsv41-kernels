@@ -40,6 +40,7 @@ from cannbotdsl.ops.sync import cube_pipe_barrier, onchip_rewind, vec_pipe_barri
 from cannbotdsl.ring_buffer import RingBuffer
 from cannbotdsl.tensor import from_tensor, make_layout, tile_slice
 
+from .._internal.core_grid import TRACK_F_GRID, stream_grid
 from .._internal.sync_contract import FRONT_Q_NORM, FRONT_QKV
 
 H_DIM = 5120
@@ -1154,6 +1155,7 @@ def compile_qkv_prelude(
 
 
 def get_qkv_prelude_kernel(rows: int, x_sf_stride: int, emit_bf16: bool, scale_alg: int = 1):
+    stream_grid(torch.npu.current_stream(), TRACK_F_GRID)
     key = (int(rows), int(x_sf_stride), bool(emit_bf16), int(scale_alg))
     op = _KERNEL_CACHE.get(key)
     if op is None:

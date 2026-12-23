@@ -5,6 +5,7 @@
 import torch
 
 from .._internal.checks import check_device, check_tensor
+from .._internal.core_grid import CoreGrid, stream_grid
 from .._internal.programs import device_program
 from .._internal.sync_contract import DRAFT_CTX_FC_DONE, DRAFT_CTX_QUANT_READY
 from ..comm import UbMemWindowContext
@@ -12,7 +13,7 @@ from ..comm.config import TAGGED_GATHER_BASE, WINDOW_BYTES, WORLD_SIZE
 
 
 @device_program
-def _compile_fc_context():
+def _compile_fc_context(grid: CoreGrid):
     from ..comm.ubmem_dsl import _tagged_gather_stripe
 
     step, col, base = 640, 32, TAGGED_GATHER_BASE
@@ -46,7 +47,8 @@ def _compile_fc_context():
     from cannbotdsl.ring_buffer import RingBuffer
     from cannbotdsl.tensor import from_tensor, make_layout, tile_slice
 
-    K, m, ctx_col, scale = 5120, 6, 48, 160
+    K, m, ctx_col, scale = 5120, 6, grid.context_columns, 160
+    blocks, depth = grid.context_blocks, grid.context_l0b_depth
     from cannbotdsl.ops.reg.cast import RoundingMode
 
     tile = 1024
@@ -189,14 +191,13 @@ def _compile_fc_context():
             vec_pipe_barrier(PIPE.ALL)
             ready.arrive(PIPE.MTE3)
         if is_aic():
-            # While the vector cores compute MX, transfer the full 48-column
-            # stripe from the original ND checkpoint view and organize it in L1.
+            # The projection stripe is already in L1.
             ax = Buffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((16, K)))
             sa = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((scale, 16)))
             aq = RingBuffer(MemLoc.L0A, dt.float8_e4m3fn, make_layout((16, step)), depth=2)
-            bq = RingBuffer(MemLoc.L0B, dt.float8_e4m3fn, make_layout((ctx_col, step)), depth=2)
+            bq = RingBuffer(MemLoc.L0B, dt.float8_e4m3fn, make_layout((ctx_col, step)), depth=depth)
             acc = Buffer(MemLoc.L0C, dt.float32, make_layout((16, ctx_col)))
-            # All 60 activation tiles and paired scales must be visible.
+            # All 30 activation tiles and paired scales must be visible.
             ready.wait(PIPE.MTE2)
             mem_copy(ax[:m, None], q.reshape(m, K))
             mem_copy(sa.permute(1, 0)[:m, None], sf.view(dtype=dt.float8_e8m0).reshape(m, scale))
@@ -292,7 +293,7 @@ def _compile_fc_context():
 
     @host
     def launch(q, scales, w, ws, out, dst, inbox, rank, gamma, norm, eps, cq, cs, cw, cws, kv):
-        _opt69_fc_ag[32](q, scales, w, ws, out, dst, inbox, rank, gamma, norm, eps, cq, cs, cw, cws, kv)
+        _opt69_fc_ag[blocks](q, scales, w, ws, out, dst, inbox, rank, gamma, norm, eps, cq, cs, cw, cws, kv)
 
     S = d.TensorSpec
     return d.compile(
@@ -317,7 +318,7 @@ def _compile_fc_context():
 
 
 @device_program
-def _compile_m10_context():
+def _compile_m10_context(grid: CoreGrid):
     """Normalize the six context rows and project their KV in one mixed kernel."""
     step = 640
     import cannbotdsl as d
@@ -347,7 +348,8 @@ def _compile_m10_context():
     from cannbotdsl.ring_buffer import RingBuffer
     from cannbotdsl.tensor import from_tensor, make_layout, tile_slice
 
-    K, N, m, col, scale = 5120, 1536, 6, 48, 160
+    K, N, m, col, scale = 5120, 1536, 6, grid.context_columns, 160
+    blocks, depth = grid.context_blocks, grid.context_l0b_depth
     from cannbotdsl.ops.reg.cast import RoundingMode
 
     tile = 1024
@@ -482,14 +484,14 @@ def _compile_m10_context():
             vec_pipe_barrier(PIPE.ALL)
             ready.arrive(PIPE.MTE3)
         if is_aic():
-            # While the vector cores compute MX, transfer the full 48-column
+            # While the vector cores compute MX, transfer the full output
             # stripe from the original ND checkpoint view and organize it in L1.
             ax = Buffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((16, K)))
             sa = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((scale, 16)))
             bx = Buffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((col, K)))
             sb = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((scale, col)))
             aq = RingBuffer(MemLoc.L0A, dt.float8_e4m3fn, make_layout((16, step)), depth=2)
-            bq = RingBuffer(MemLoc.L0B, dt.float8_e4m3fn, make_layout((col, step)), depth=2)
+            bq = RingBuffer(MemLoc.L0B, dt.float8_e4m3fn, make_layout((col, step)), depth=depth)
             acc = Buffer(MemLoc.L0C, dt.float32, make_layout((16, col)))
             src = from_tensor(w, dt.float8_e4m3fn, make_layout((col, K)), offset=block * col * K, data_format="nd")
             mem_copy(bx, src, options=copy_options(l2_cache_ctl=4))
@@ -497,7 +499,7 @@ def _compile_m10_context():
                 ws, dt.float8_e8m0, make_layout((col, scale)), offset=block * col * scale, data_format="nd"
             )
             mem_copy(sb.permute(1, 0), srow, options=copy_options(l2_cache_ctl=4))
-            # All 60 activation tiles and paired scales must be visible.
+            # All 30 activation tiles and paired scales must be visible.
             ready.wait(PIPE.MTE2)
             mem_copy(ax[:m, None], q.reshape(m, K))
             mem_copy(sa.permute(1, 0)[:m, None], sf.view(dtype=dt.float8_e8m0).reshape(m, scale))
@@ -519,7 +521,7 @@ def _compile_m10_context():
 
     @host
     def launch(x, gamma, yout, eps: dt.float32, q, sf, w, ws, y):
-        _m10_context[32](x, gamma, yout, eps, q, sf, w, ws, y)
+        _m10_context[blocks](x, gamma, yout, eps, q, sf, w, ws, y)
 
     S = d.TensorSpec
     return d.compile(
@@ -569,13 +571,14 @@ def run_draft_context_fused(
     check_tensor(weight_scales.view(1536, 160), (1536, 160), torch.uint8)
     check_tensor(normalized, (6, 5120), torch.bfloat16)
     check_tensor(kv, (6, 1536), torch.bfloat16)
+    grid = stream_grid(torch.npu.current_stream(x.device))
     cw = weight.view(torch.uint8).view(-1)
     cws = weight_scales.view(-1)
     cq = x.new_empty((30720,), dtype=torch.float8_e4m3fn)
     cs = x.new_empty((960,), dtype=torch.uint8)
     if fc_packed is None and fc_scales is None and ubmem_ctx is None:
         check_tensor(x, (6, 5120), torch.bfloat16)
-        _compile_m10_context()(x.view(-1), gamma, normalized.view(-1), eps, cq, cs, cw, cws, kv)
+        _compile_m10_context(grid)(x.view(-1), gamma, normalized.view(-1), eps, cq, cs, cw, cws, kv)
         return
     if fc_packed is None or fc_scales is None or ubmem_ctx is None:
         raise ValueError("Fused context requires FC weights, scales and TP8 context together")
@@ -585,11 +588,11 @@ def run_draft_context_fused(
     check_tensor(fc_packed, (640 * 15360,), torch.uint8)
     check_tensor(fc_scales.view(640, 480), (640, 480), torch.uint8)
     inbox = ubmem_ctx.private_window()
-    program = _compile_fc_context()
+    program = _compile_fc_context(grid)
     q, sf, _ = run_mxfp8_odd_k_linear(x)
     part = x.new_empty((6, 640))
     agg = x.new_empty((30720,))
-    ubmem_ctx.prepare_launch(x, aic=32)
+    ubmem_ctx.prepare_launch(x, aic=grid.context_blocks, aiv=2 * grid.context_blocks)
     program(
         q,
         sf.view(6, 480),

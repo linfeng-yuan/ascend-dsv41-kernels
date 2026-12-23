@@ -3,7 +3,7 @@
 Front-end arrival 10 is consumed by MLA. Front-end and MLA retain the sync
 allocator. After the global MLA fence, W4A may reuse the low flags. W4A resets
 the allocator before FP4. FP4 keeps it alive through the W4B entry fence.
-Flags 13 through 15 are unassigned in the fused path.
+Track F reuses flag 13 for its cross-layer QKV handoff after W4B.
 """
 
 from types import MappingProxyType
@@ -79,6 +79,7 @@ W4B_AR_B = FLAG_4
 W4B_AR_C = FLAG_5
 W4B_DOWN_AIC2VEC = FLAG_7
 W4B_P8_SYNC = FLAG_11
+GROUP_NEXT_QKV = FLAG_13
 
 # Standalone kernels may reuse the same numbers in different lifetimes.
 STANDALONE_FP4_ACTIVATION_READY = FLAG_1

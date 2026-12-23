@@ -6,6 +6,7 @@ from functools import cache
 from typing import TYPE_CHECKING
 
 from .._internal import sync_contract
+from .._internal.core_grid import TRACK_F_GRID, TRACK_OWNERS, CoreGrid
 from ..comm import config as ubmem
 from .config import FP4MoEConfig
 
@@ -24,8 +25,19 @@ DEDUP_META_I32 = 128  # [0]=num_u, [1..36]=desc, [40..75]=orig, [80..115]=(u<<3)
 
 
 @cache
-def build_fp4_moe_body(config: FP4MoEConfig, *, bf16_ep: bool = True, draft: bool = False, routed_only: bool = False):
+def build_fp4_moe_body(
+    config: FP4MoEConfig,
+    *,
+    bf16_ep: bool = True,
+    draft: bool = False,
+    routed_only: bool = False,
+    grid: CoreGrid = TRACK_F_GRID,
+):
     """Return the native expert body for fixed TP8 geometry."""
+    resident_aic = grid.num_aic
+    release_begin = grid.down_release_begin
+    dedup_lane = grid.dedup_lane
+    push_lanes = grid.w4b_push_lanes
     import cannbotdsl as d
     from cannbotdsl import (
         PIPE,
@@ -730,30 +742,34 @@ def build_fp4_moe_body(config: FP4MoEConfig, *, bf16_ep: bool = True, draft: boo
 
     @jit
     def _gate_mm_dspark(x, weights, logits):
-        # 32 full AIC cores: 4 N-tiles (n=32) x 8 K-splits (ck=640, step=160) -> (5, 1024) fp32.
+        # 32 logical owners: 4 N-tiles (n=32) x 8 K-splits (ck=640, step=160) -> (5, 1024) fp32.
         core = dt.int64(get_block_idx())
         set_mmad_direction("n")
         n, ck, step = 32, 640, 160
-        split = core % 8
-        col = (core // 8) * n
-        aa = Buffer(MemLoc.L1, dt.bfloat16, make_layout((16, ck)))
-        bb = RingBuffer(MemLoc.L1, dt.bfloat16, make_layout((n, step)), depth=2)
-        ax = Buffer(MemLoc.L0A, dt.bfloat16, make_layout((16, step)))
-        bx = Buffer(MemLoc.L0B, dt.bfloat16, make_layout((n, step)))
-        acc = Buffer(MemLoc.L0C, dt.float32, make_layout((16, n)))
-        mem_copy(aa[:5, None], x[None, split * ck : (split + 1) * ck])
-        for j in d.range(ck // step, unroll=4):
+        for owner in d.range(core, TRACK_OWNERS, resident_aic):
+            split = owner % 8
+            col = (owner // 8) * n
+            aa = Buffer(MemLoc.L1, dt.bfloat16, make_layout((16, ck)))
+            bb = RingBuffer(MemLoc.L1, dt.bfloat16, make_layout((n, step)), depth=2)
+            ax = Buffer(MemLoc.L0A, dt.bfloat16, make_layout((16, step)))
+            bx = Buffer(MemLoc.L0B, dt.bfloat16, make_layout((n, step)))
+            acc = Buffer(MemLoc.L0C, dt.float32, make_layout((16, n)))
+            mem_copy(aa[:5, None], x[None, split * ck : (split + 1) * ck])
+            for j in d.range(ck // step, unroll=4):
+                mem_copy(
+                    bb.next_write(),
+                    weights[col : col + n, split * ck + j * step : split * ck + (j + 1) * step],
+                    options=copy_options(l2_cache_ctl=4),
+                )
+                mem_copy(ax, tile_slice(aa, (16, step), (0, j)))
+                mem_copy(bx, bb.next_read())
+                matmul(acc, ax, bx, init=j == 0, unit_flag=3 if j == ck // step - 1 else 2)
             mem_copy(
-                bb.next_write(),
-                weights[col : col + n, split * ck + j * step : split * ck + (j + 1) * step],
-                options=copy_options(l2_cache_ctl=4),
+                logits[None, split * 128 + col : split * 128 + col + n],
+                acc[:5, None],
+                options=copy_options(unit_flag=3),
             )
-            mem_copy(ax, tile_slice(aa, (16, step), (0, j)))
-            mem_copy(bx, bb.next_read())
-            matmul(acc, ax, bx, init=j == 0, unit_flag=3 if j == ck // step - 1 else 2)
-        mem_copy(
-            logits[None, split * 128 + col : split * 128 + col + n], acc[:5, None], options=copy_options(unit_flag=3)
-        )
+            cube_pipe_barrier(PIPE.ALL)
 
     @jit
     def _gate_topk_dspark(logits, text, visual, img, ids, prob, factor):
@@ -841,28 +857,30 @@ def build_fp4_moe_body(config: FP4MoEConfig, *, bf16_ep: bool = True, draft: boo
         set_mmad_direction("n")
         if d.const_expr(fast_gate):
             n, ck, step = 48, 1280, 320
-            split = core % 4
-            col = (core // 4) * n
-            aa = Buffer(MemLoc.L1, dt.bfloat16, make_layout((16, ck)))
-            bb = RingBuffer(MemLoc.L1, dt.bfloat16, make_layout((n, step)), depth=2)
-            ax = Buffer(MemLoc.L0A, dt.bfloat16, make_layout((16, step)))
-            bx = Buffer(MemLoc.L0B, dt.bfloat16, make_layout((n, step)))
-            acc = Buffer(MemLoc.L0C, dt.float32, make_layout((16, n)))
-            mem_copy(aa[:6, None], x[None, split * ck : (split + 1) * ck])
-            for j in d.range(ck // step, unroll=4):
+            for owner in d.range(core, TRACK_OWNERS, resident_aic):
+                split = owner % 4
+                col = (owner // 4) * n
+                aa = Buffer(MemLoc.L1, dt.bfloat16, make_layout((16, ck)))
+                bb = RingBuffer(MemLoc.L1, dt.bfloat16, make_layout((n, step)), depth=2)
+                ax = Buffer(MemLoc.L0A, dt.bfloat16, make_layout((16, step)))
+                bx = Buffer(MemLoc.L0B, dt.bfloat16, make_layout((n, step)))
+                acc = Buffer(MemLoc.L0C, dt.float32, make_layout((16, n)))
+                mem_copy(aa[:6, None], x[None, split * ck : (split + 1) * ck])
+                for j in d.range(ck // step, unroll=4):
+                    mem_copy(
+                        bb.next_write(),
+                        weights[col : col + n, split * ck + j * step : split * ck + (j + 1) * step],
+                        options=copy_options(l2_cache_ctl=4),
+                    )
+                    mem_copy(ax, tile_slice(aa, (16, step), (0, j)))
+                    mem_copy(bx, bb.next_read())
+                    matmul(acc, ax, bx, init=j == 0, unit_flag=3 if j == ck // step - 1 else 2)
                 mem_copy(
-                    bb.next_write(),
-                    weights[col : col + n, split * ck + j * step : split * ck + (j + 1) * step],
-                    options=copy_options(l2_cache_ctl=4),
+                    logits[None, split * 384 + col : split * 384 + col + n],
+                    acc[:6, None],
+                    options=copy_options(unit_flag=3),
                 )
-                mem_copy(ax, tile_slice(aa, (16, step), (0, j)))
-                mem_copy(bx, bb.next_read())
-                matmul(acc, ax, bx, init=j == 0, unit_flag=3 if j == ck // step - 1 else 2)
-            mem_copy(
-                logits[None, split * 384 + col : split * 384 + col + n],
-                acc[:6, None],
-                options=copy_options(unit_flag=3),
-            )
+                cube_pipe_barrier(PIPE.ALL)
         else:
             n, ck, step = 128, 640, 160
             if core < 24:
@@ -1110,23 +1128,23 @@ def build_fp4_moe_body(config: FP4MoEConfig, *, bf16_ep: bool = True, draft: boo
                         else (
                             dt.int64(10)
                             if num_u >= 22
-                            else ((((num_u * 6) // 32) * 32) // 6 if num_u >= 11 else (num_u >> 1))
+                            else ((((num_u * 6) // TRACK_OWNERS) * TRACK_OWNERS) // 6 if num_u >= 11 else (num_u >> 1))
                         )
                     )
                     if mid_u >= num_u:
                         mid_u = num_u >> 1
                 else:
-                    mid_u = (((num_u * 6) // 32) * 32) // 6 if num_u >= 11 else (num_u >> 1)
+                    mid_u = (((num_u * 6) // TRACK_OWNERS) * TRACK_OWNERS) // 6 if num_u >= 11 else (num_u >> 1)
                     if mid_u >= num_u:
                         mid_u = num_u >> 1
             for wv in range(2):
                 w_beg = dt.int64(0) if wv == 0 else (mid_u * 6)
                 w_end = (mid_u * 6) if wv == 0 else (num_u * 6)
                 n_tiles = w_end - w_beg
-                rem_t = n_tiles % 32
+                rem_t = n_tiles % TRACK_OWNERS
                 do_tail_split = d.const_expr(use_tsplit) and (rem_t > 0) and (rem_t <= 16)
                 loop_end = (w_end - rem_t) if do_tail_split else w_end
-                for work in range(w_beg + core, loop_end, 32):
+                for work in range(w_beg + core, loop_end, resident_aic):
                     u = work // 6
                     col = work % 6
                     desc = dt.int64(scalar.load_bypass(meta_gm.ptr(1 + u)))
@@ -1377,10 +1395,10 @@ def build_fp4_moe_body(config: FP4MoEConfig, *, bf16_ep: bool = True, draft: boo
                                 )
                 if d.const_expr(use_tsplit):
                     if rem_t > 0 and rem_t <= 10:
-                        if core < rem_t * 3:
+                        for owner in range(core, rem_t * 3, resident_aic):
                             _up_run_subtile(
-                                loop_end + (core // 3),
-                                core % 3,
+                                loop_end + (owner // 3),
+                                owner % 3,
                                 32,
                                 meta_gm,
                                 a_l1,
@@ -1396,10 +1414,10 @@ def build_fp4_moe_body(config: FP4MoEConfig, *, bf16_ep: bool = True, draft: boo
                                 acc1,
                             )
                     elif rem_t > 10 and rem_t <= 16:
-                        if core < rem_t * 2:
+                        for owner in range(core, rem_t * 2, resident_aic):
                             _up_run_subtile(
-                                loop_end + (core // 2),
-                                core % 2,
+                                loop_end + (owner // 2),
+                                owner % 2,
                                 48,
                                 meta_gm,
                                 a_l1,
@@ -1444,8 +1462,6 @@ def build_fp4_moe_body(config: FP4MoEConfig, *, bf16_ep: bool = True, draft: boo
     ):
         core = dt.int64(get_block_idx())
         lane = dt.int64(get_subblock_id())
-        span = core // 4
-        c_in_span = core % 4
         a_l1_dn = Buffer(MemLoc.L1, dt.fp4x2_e2m1, make_layout((160, KP)))
         sa_l1 = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((KP // 32, 160))).permute(1, 0)
         w_l1 = RingBuffer(MemLoc.L1, dt.fp4x2_e2m1, make_layout((DN_BIG, KP)), depth=3)
@@ -1459,51 +1475,53 @@ def build_fp4_moe_body(config: FP4MoEConfig, *, bf16_ep: bool = True, draft: boo
             set_fp32_mode()
             enable_fp8()
             if d.const_expr(not routed_only):
-                w_sh_slot = w_l1.next_write()
-                sw_sh_slot = sw_l1.next_write()
-                sh_sc_src = (
-                    from_tensor(
-                        sz,
-                        dt.float8_e8m0,
-                        make_layout((KP // 64, 160, 2)),
-                        offset=core * (KP // 32) * 160,
-                        data_format="nd",
-                    )
-                    .permute(0, 2, 1)
-                    .flatten(0, 1)
-                )
-                mem_copy(
-                    tile_slice(sw_sh_slot, (KP // 32, 160), (0, 0)), sh_sc_src, options=copy_options(l2_cache_ctl=4)
-                )
-                sf_share = tile_slice(sw_l1.next_read(), (KP // 32, 160), (0, 0))
-                mem_copy(
-                    from_tensor(w_sh_slot, dt.uint8, make_layout((160 * KP,)), data_format="nd"),
-                    from_tensor(z, dt.uint8, make_layout((160 * KP,)), offset=core * 160 * KP),
-                    options=copy_options(l2_cache_ctl=4),
-                )
-                w_sh_cur = from_tensor(w_l1.next_read(), dt.float8_e4m3fn, make_layout((160, KP)))
                 sh_q_ready.wait(PIPE.S)
-                a_l1_fp8 = from_tensor(a_l1_dn, dt.float8_e4m3fn, make_layout((16, KP)))
-                mem_copy(a_l1_fp8[:t_dim, None], q_s.view(dtype=dt.float8_e4m3fn))
-                mem_copy(sa_l1[:t_dim, None], sf_s.view(dtype=dt.float8_e8m0))
-                mem_copy(ax_fp8, a_l1_fp8, options=copy_options(mx_scale=tile_slice(sa_l1, (16, KP // 32), (0, 0))))
-                ax_sh = ax_fp8
-                for side in range(2):
-                    bx_sw = from_tensor(bx_fp4.next_write(), dt.float8_e4m3fn, make_layout((80, KP)))
-                    mem_copy(
-                        bx_sw,
-                        tile_slice(w_sh_cur, (80, KP), (side, 0)),
-                        options=copy_options(mx_scale=tile_slice(sf_share, (KP // 32, 80), (0, side))),
+                for owner in range(core, TRACK_OWNERS, resident_aic):
+                    w_sh_slot = w_l1.next_write()
+                    sw_sh_slot = sw_l1.next_write()
+                    sh_sc_src = (
+                        from_tensor(
+                            sz,
+                            dt.float8_e8m0,
+                            make_layout((KP // 64, 160, 2)),
+                            offset=owner * (KP // 32) * 160,
+                            data_format="nd",
+                        )
+                        .permute(0, 2, 1)
+                        .flatten(0, 1)
                     )
-                    bx_sr = from_tensor(bx_fp4.next_read(), dt.float8_e4m3fn, make_layout((80, KP)))
-                    acc_sw = tile_slice(acc_c.next_write(), (16, 80), (0, 0))
-                    matmul(acc_sw, ax_sh, bx_sr, init=True, mx_mode=True, unit_flag=3)
-                    d_off = core * 160 + side * 80
                     mem_copy(
-                        shared[:t_dim, d_off : d_off + 80],
-                        tile_slice(acc_c.next_read(), (16, 80), (0, 0))[:t_dim, None],
-                        options=copy_options(unit_flag=3),
+                        tile_slice(sw_sh_slot, (KP // 32, 160), (0, 0)), sh_sc_src, options=copy_options(l2_cache_ctl=4)
                     )
+                    sf_share = tile_slice(sw_l1.next_read(), (KP // 32, 160), (0, 0))
+                    mem_copy(
+                        from_tensor(w_sh_slot, dt.uint8, make_layout((160 * KP,)), data_format="nd"),
+                        from_tensor(z, dt.uint8, make_layout((160 * KP,)), offset=owner * 160 * KP),
+                        options=copy_options(l2_cache_ctl=4),
+                    )
+                    w_sh_cur = from_tensor(w_l1.next_read(), dt.float8_e4m3fn, make_layout((160, KP)))
+                    a_l1_fp8 = from_tensor(a_l1_dn, dt.float8_e4m3fn, make_layout((16, KP)))
+                    mem_copy(a_l1_fp8[:t_dim, None], q_s.view(dtype=dt.float8_e4m3fn))
+                    mem_copy(sa_l1[:t_dim, None], sf_s.view(dtype=dt.float8_e8m0))
+                    mem_copy(ax_fp8, a_l1_fp8, options=copy_options(mx_scale=tile_slice(sa_l1, (16, KP // 32), (0, 0))))
+                    ax_sh = ax_fp8
+                    for side in range(2):
+                        bx_sw = from_tensor(bx_fp4.next_write(), dt.float8_e4m3fn, make_layout((80, KP)))
+                        mem_copy(
+                            bx_sw,
+                            tile_slice(w_sh_cur, (80, KP), (side, 0)),
+                            options=copy_options(mx_scale=tile_slice(sf_share, (KP // 32, 80), (0, side))),
+                        )
+                        bx_sr = from_tensor(bx_fp4.next_read(), dt.float8_e4m3fn, make_layout((80, KP)))
+                        acc_sw = tile_slice(acc_c.next_write(), (16, 80), (0, 0))
+                        matmul(acc_sw, ax_sh, bx_sr, init=True, mx_mode=True, unit_flag=3)
+                        d_off = owner * 160 + side * 80
+                        mem_copy(
+                            shared[:t_dim, d_off : d_off + 80],
+                            tile_slice(acc_c.next_read(), (16, 80), (0, 0))[:t_dim, None],
+                            options=copy_options(unit_flag=3),
+                        )
+                    cube_pipe_barrier(PIPE.ALL)
             if d.const_expr(use_dn_pramp):
                 cube_sync_notify(PIPE.MTE1, PIPE.MTE2, 1)
                 cube_sync_wait(PIPE.MTE1, PIPE.MTE2, 1)
@@ -1521,26 +1539,49 @@ def build_fp4_moe_body(config: FP4MoEConfig, *, bf16_ep: bool = True, draft: boo
                         else (
                             dt.int64(10)
                             if num_u >= 22
-                            else ((((num_u * 6) // 32) * 32) // 6 if num_u >= 11 else (num_u >> 1))
+                            else ((((num_u * 6) // TRACK_OWNERS) * TRACK_OWNERS) // 6 if num_u >= 11 else (num_u >> 1))
                         )
                     )
                     if mid_u >= num_u:
                         mid_u = num_u >> 1
                 else:
-                    mid_u = (((num_u * 6) // 32) * 32) // 6 if num_u >= 11 else (num_u >> 1)
+                    mid_u = (((num_u * 6) // TRACK_OWNERS) * TRACK_OWNERS) // 6 if num_u >= 11 else (num_u >> 1)
                     if mid_u >= num_u:
                         mid_u = num_u >> 1
+            # All supported grids are multiples of four. Each Cube reuses
+            # its ordered expert subset for every 320-column job, even when
+            # it owns work in only the second half of the output.
+            c_in_span = core % 4
             n_a = ((mid_u - c_in_span + 3) // 4) if mid_u > c_in_span else dt.int64(0)
             n_tot = ((num_u - c_in_span + 3) // 4) if num_u > c_in_span else dt.int64(0)
-            if d.const_expr(use_dn_pramp):
-                for pass_id in range(3):
-                    col_big = span if pass_id < 2 else (8 + span)
-                    i_beg = dt.int64(0) if pass_id != 1 else n_a
-                    i_end = n_a if pass_id == 0 else n_tot
-                    cnt_p = i_end - i_beg
-                    pf_n = cnt_p if cnt_p < 2 else dt.int64(2)
+            transfer10_a.wait(PIPE.S)
+            for idx in range(n_a):
+                u_p = c_in_span + idx * 4
+                mem_copy(
+                    tile_slice(a_l1_dn, (16, KP), (idx, 0)),
+                    from_tensor(q4, dt.fp4x2_e2m1, make_layout((16, KP)), offset=u_p * 16 * (KP // 2)),
+                )
+                mem_copy(
+                    tile_slice(sa_l1, (16, KP // 32), (idx, 0)),
+                    sf4[u_p * 16 : u_p * 16 + 16, : KP // 32].view(dtype=dt.float8_e8m0),
+                )
+            transfer10_b.wait(PIPE.S)
+            for idx in range(n_a, n_tot):
+                u_p = c_in_span + idx * 4
+                mem_copy(
+                    tile_slice(a_l1_dn, (16, KP), (idx, 0)),
+                    from_tensor(q4, dt.fp4x2_e2m1, make_layout((16, KP)), offset=u_p * 16 * (KP // 2)),
+                )
+                mem_copy(
+                    tile_slice(sa_l1, (16, KP // 32), (idx, 0)),
+                    sf4[u_p * 16 : u_p * 16 + 16, : KP // 32].view(dtype=dt.float8_e8m0),
+                )
+            for job in range(core, 2 * TRACK_OWNERS, resident_aic):
+                col_big = job // 4
+                if d.const_expr(use_dn_pramp):
+                    pf_n = n_tot if n_tot < 2 else dt.int64(2)
                     for p_i in range(pf_n):
-                        u_f = c_in_span + (i_beg + p_i) * 4
+                        u_f = c_in_span + p_i * 4
                         et_f = (dt.int64(scalar.load_bypass(meta_gm.ptr(1 + u_f))) & 0x3FF) * 16 + col_big
                         mem_copy(
                             from_tensor(w_l1.next_write(), dt.uint8, make_layout((DN_TILE_BYTES,)), data_format="nd"),
@@ -1559,31 +1600,7 @@ def build_fp4_moe_body(config: FP4MoEConfig, *, bf16_ep: bool = True, draft: boo
                             .flatten(0, 1)
                         )
                         mem_copy(sw_l1.next_write(), sw_f, options=copy_options(l2_cache_ctl=4))
-                    if pass_id == 0:
-                        transfer10_a.wait(PIPE.S)
-                        for idx in range(n_a):
-                            u_p = c_in_span + idx * 4
-                            mem_copy(
-                                tile_slice(a_l1_dn, (16, KP), (idx, 0)),
-                                from_tensor(q4, dt.fp4x2_e2m1, make_layout((16, KP)), offset=u_p * 16 * (KP // 2)),
-                            )
-                            mem_copy(
-                                tile_slice(sa_l1, (16, KP // 32), (idx, 0)),
-                                sf4[u_p * 16 : u_p * 16 + 16, : KP // 32].view(dtype=dt.float8_e8m0),
-                            )
-                    elif pass_id == 1:
-                        transfer10_b.wait(PIPE.S)
-                        for idx in range(n_a, n_tot):
-                            u_p = c_in_span + idx * 4
-                            mem_copy(
-                                tile_slice(a_l1_dn, (16, KP), (idx, 0)),
-                                from_tensor(q4, dt.fp4x2_e2m1, make_layout((16, KP)), offset=u_p * 16 * (KP // 2)),
-                            )
-                            mem_copy(
-                                tile_slice(sa_l1, (16, KP // 32), (idx, 0)),
-                                sf4[u_p * 16 : u_p * 16 + 16, : KP // 32].view(dtype=dt.float8_e8m0),
-                            )
-                    for idx in range(i_beg, i_end):
+                    for idx in range(n_tot):
                         w_cur = w_l1.next_read()
                         sw_cur = sw_l1.next_read()
                         ax_r = from_tensor(ax_fp8, dt.fp4x2_e2m1, make_layout((16, KP)))
@@ -1600,7 +1617,7 @@ def build_fp4_moe_body(config: FP4MoEConfig, *, bf16_ep: bool = True, draft: boo
                             )
                             matmul(acc_c.next_write(), ax_r, bx_fp4.next_read(), init=True, mx_mode=True, unit_flag=3)
                             mem_copy(ep_ub.next_write(), acc_c.next_read(), options=copy_options(unit_flag=3))
-                        if idx + 2 < i_end:
+                        if idx + 2 < n_tot:
                             u_n = c_in_span + (idx + 2) * 4
                             et_n = (dt.int64(scalar.load_bypass(meta_gm.ptr(1 + u_n))) & 0x3FF) * 16 + col_big
                             mem_copy(
@@ -1622,36 +1639,8 @@ def build_fp4_moe_body(config: FP4MoEConfig, *, bf16_ep: bool = True, draft: boo
                                 .flatten(0, 1)
                             )
                             mem_copy(sw_l1.next_write(), sw_n, options=copy_options(l2_cache_ctl=4))
-            else:
-                for pass_id in range(3):
-                    if pass_id == 0:
-                        transfer10_a.wait(PIPE.S)
-                        for idx in range(n_a):
-                            u_p = c_in_span + idx * 4
-                            mem_copy(
-                                tile_slice(a_l1_dn, (16, KP), (idx, 0)),
-                                from_tensor(q4, dt.fp4x2_e2m1, make_layout((16, KP)), offset=u_p * 16 * (KP // 2)),
-                            )
-                            mem_copy(
-                                tile_slice(sa_l1, (16, KP // 32), (idx, 0)),
-                                sf4[u_p * 16 : u_p * 16 + 16, : KP // 32].view(dtype=dt.float8_e8m0),
-                            )
-                    elif pass_id == 1:
-                        transfer10_b.wait(PIPE.S)
-                        for idx in range(n_a, n_tot):
-                            u_p = c_in_span + idx * 4
-                            mem_copy(
-                                tile_slice(a_l1_dn, (16, KP), (idx, 0)),
-                                from_tensor(q4, dt.fp4x2_e2m1, make_layout((16, KP)), offset=u_p * 16 * (KP // 2)),
-                            )
-                            mem_copy(
-                                tile_slice(sa_l1, (16, KP // 32), (idx, 0)),
-                                sf4[u_p * 16 : u_p * 16 + 16, : KP // 32].view(dtype=dt.float8_e8m0),
-                            )
-                    col_big = span if pass_id < 2 else (8 + span)
-                    i_beg = dt.int64(0) if pass_id != 1 else n_a
-                    i_end = n_a if pass_id == 0 else n_tot
-                    for idx in range(i_beg, i_end):
+                else:
+                    for idx in range(n_tot):
                         u = c_in_span + idx * 4
                         desc = dt.int64(scalar.load_bypass(meta_gm.ptr(1 + u)))
                         expert = desc & 0x3FF
@@ -1689,6 +1678,7 @@ def build_fp4_moe_body(config: FP4MoEConfig, *, bf16_ep: bool = True, draft: boo
                             )
                             matmul(acc_c.next_write(), ax_r, bx_fp4.next_read(), init=True, mx_mode=True, unit_flag=3)
                             mem_copy(ep_ub.next_write(), acc_c.next_read(), options=copy_options(unit_flag=3))
+                cube_pipe_barrier(PIPE.ALL)
         else:
             down_w0 = BlockSync(
                 "all_vec_to_vec",
@@ -1705,7 +1695,8 @@ def build_fp4_moe_body(config: FP4MoEConfig, *, bf16_ep: bool = True, draft: boo
                 mem_copy(meta_ub, meta_gm[:DEDUP_META_I32])
                 vec_pipe_barrier(PIPE.ALL)
                 num_u = dt.int64(meta_ub[0])
-                for t in range(2):
+                for job in range(core, 2 * TRACK_OWNERS, resident_aic):
+                    c_in_span = job % 4
                     with vf(mode="simd"):
                         m64 = reg.full_mask()
                         z0 = reg.vdups(dt.float32(0.0), dtype=dt.float32)
@@ -1804,7 +1795,10 @@ def build_fp4_moe_body(config: FP4MoEConfig, *, bf16_ep: bool = True, draft: boo
                                             mask=m32,
                                         )
                                         reg.vstore(
-                                            acc_f, dst0 + 128, reg.vadd(reg.vload(acc_f, dst0 + 128), tm, mask=m32), m32
+                                            acc_f,
+                                            dst0 + 128,
+                                            reg.vadd(reg.vload(acc_f, dst0 + 128), tm, mask=m32),
+                                            m32,
                                         )
                                         reg.vmem_bar(mode="vst_vld")
                                 else:
@@ -1829,7 +1823,10 @@ def build_fp4_moe_body(config: FP4MoEConfig, *, bf16_ep: bool = True, draft: boo
                                             mask=m32,
                                         )
                                         reg.vstore(
-                                            acc_f, dst0 + 128, reg.vadd(reg.vload(acc_f, dst0 + 128), tm, mask=m32), m32
+                                            acc_f,
+                                            dst0 + 128,
+                                            reg.vadd(reg.vload(acc_f, dst0 + 128), tm, mask=m32),
+                                            m32,
                                         )
                                         reg.vmem_bar(mode="vst_vld")
                                 r_cur = r_cur + s_r
@@ -1845,11 +1842,13 @@ def build_fp4_moe_body(config: FP4MoEConfig, *, bf16_ep: bool = True, draft: boo
                             )
                         reg.vmem_bar(mode="vst_vld")
                     vec_pipe_barrier(PIPE.ALL)
-                    col_off = t * 2560 + span * 320
+                    col_off = (job // 4) * 320
                     mem_copy(part24[c_in_span * t_dim : (c_in_span + 1) * t_dim, col_off : col_off + 320], out_ub)
                     if d.const_expr(wave0_push):
-                        if t == 0:
-                            vec_pipe_barrier(PIPE.MTE3)
+                        # Exactly one signal per resident worker, after its
+                        # last first-half store. Surplus workers on 36/72
+                        # can signal after their sole second-half store.
+                        if job >= release_begin and job < release_begin + resident_aic:
                             down_w0.arrive(PIPE.MTE3)
                 if d.const_expr(wave0_push):
                     down_w0.wait(PIPE.S)
@@ -1865,14 +1864,14 @@ def build_fp4_moe_body(config: FP4MoEConfig, *, bf16_ep: bool = True, draft: boo
                         from_tensor(window, dt.uint64, make_layout((1,)), offset=EPOCH_OFFSET).ptr(0)
                     )
                     slot = dt.int64(epoch) & (NUM_SLOTS - 1)
-                    if core < 20:
+                    if core < push_lanes:
                         mem_copy(
                             from_tensor(peers, dt.uint32, make_layout((2 * WORLD_SIZE,))),
                             from_tensor(window, dt.uint32, make_layout((2 * WORLD_SIZE,)), offset=PEER_TABLE_OFFSET),
                         )
                     down_w0.arrive(PIPE.MTE3)
                     down_w0.wait(PIPE.S)
-                    if core < 20:
+                    if core < push_lanes:
                         ctrl1_w0 = get_ctrl()
                         set_ctrl(ctrl1_w0 & ~((1 << 60) | (1 << 48)))
                         c_off = core * P40_W
@@ -2045,7 +2044,7 @@ def build_fp4_moe_body(config: FP4MoEConfig, *, bf16_ep: bool = True, draft: boo
                 ctrl_g = get_ctrl()
                 set_ctrl(ctrl_g & ~((1 << 60) | (1 << 48)))
                 decompose_x_bf(x_bf, x_fp4, sx_fp4)
-                _build_fp4_dedup_meta(ids, prob, meta_gm, target_aiv=60)
+                _build_fp4_dedup_meta(ids, prob, meta_gm, target_aiv=dedup_lane)
                 set_ctrl(ctrl_g)
                 vec_pipe_barrier(PIPE.MTE3)
             if d.const_expr(not routed_only):
@@ -2106,7 +2105,11 @@ def build_fp4_moe_body(config: FP4MoEConfig, *, bf16_ep: bool = True, draft: boo
         if is_aiv():
             core_v = dt.int64(get_block_idx())
             lane_v = dt.int64(get_subblock_id())
-            if lane_v == 0:
+            # Only subblock 1 owns the SwiGLU scratch. Keep this test
+            # distinct from the DOWN consumer's lane == 0 guard. On CANN
+            # 9.3 identical predicates fuse across the on-chip rewind and
+            # the routed-only program fails buffer lifetime verification.
+            if lane_v != 1:
                 # lane==0 owns ep_ub (L0C->UB) exclusively; consume t9a/t9b cleanly for infinite replay safety,
                 # zero UB touched here -> enters DOWN immediately at UP Wave B end while lane==1 runs SwiGLU Wave B!
                 if d.const_expr(not routed_only):
@@ -2182,20 +2185,26 @@ def build_fp4_moe_body(config: FP4MoEConfig, *, bf16_ep: bool = True, draft: boo
                             else (
                                 dt.int64(10)
                                 if num_u_v >= 22
-                                else ((((num_u_v * 6) // 32) * 32) // 6 if num_u_v >= 11 else (num_u_v >> 1))
+                                else (
+                                    (((num_u_v * 6) // TRACK_OWNERS) * TRACK_OWNERS) // 6
+                                    if num_u_v >= 11
+                                    else (num_u_v >> 1)
+                                )
                             )
                         )
                         if mid_u_v >= num_u_v:
                             mid_u_v = num_u_v >> 1
                     else:
-                        mid_u_v = (((num_u_v * 6) // 32) * 32) // 6 if num_u_v >= 11 else (num_u_v >> 1)
+                        mid_u_v = (
+                            (((num_u_v * 6) // TRACK_OWNERS) * TRACK_OWNERS) // 6 if num_u_v >= 11 else (num_u_v >> 1)
+                        )
                         if mid_u_v >= num_u_v:
                             mid_u_v = num_u_v >> 1
 
                 for wv in range(2):
                     if wv == 1:
                         transfer9_b.wait(PIPE.S)
-                    for r_idx in range(core_v, routes_n, 32):
+                    for r_idx in range(core_v, routes_n, resident_aic):
                         ut = dt.int64(meta_ub[80 + r_idx])
                         u_id = ut >> 3
                         in_wave = (u_id < mid_u_v) if wv == 0 else (u_id >= mid_u_v and u_id < num_u_v)
@@ -2320,6 +2329,6 @@ def build_fp4_moe_body(config: FP4MoEConfig, *, bf16_ep: bool = True, draft: boo
     return fp4_moe_body
 
 
-def build_fp4_moe_stage(spec: "FusedLayerSpec"):
+def build_fp4_moe_stage(spec: "FusedLayerSpec", *, grid: CoreGrid = TRACK_F_GRID):
     """Return the native FP4 UP, SwiGLU, DOWN and shared-expert stage."""
-    return build_fp4_moe_body(spec.fp4_moe, draft=spec.num_tokens == 5)
+    return build_fp4_moe_body(spec.fp4_moe, draft=spec.num_tokens == 5, grid=grid)

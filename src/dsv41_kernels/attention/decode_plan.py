@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""B=1, T<=6 QLI plans for the A5 32-Cube, 32-head MXFP4 path."""
+"""B=1, T<=6 QLI and MLA plans, including the 28-Cube FA schedule."""
 
 from collections.abc import Callable
 from functools import cache
@@ -205,16 +205,24 @@ def _write_decode_plan(
     query_start,
     RATIO: tl.constexpr,
     worker,
+    PACKED: tl.constexpr,
 ):
     # Fixed N8 ABI. FA[36][9], FD[72][8], count at 900, reserved words zero.
     i = worker * 256 + tl.arange(0, 256)
     core = i // 9
     col = i % 9
-    fa = core < 30
+    if PACKED:
+        # Physical 4 and 13 start at logical slots 5 and 15. When the
+        # previous row has a fifth tile they also emit slots 4 and 14.
+        logical = core + (core >= 4).to(tl.int32) + (core >= 13).to(tl.int32)
+        fa = core < 28
+    else:
+        logical = core
+        fa = core < 30
     fd = (i >= 324) & (i < 420)
     fd_col = (i - 324) % 16
-    row = tl.where(fa, core // 5, tl.where(fd, (i - 324) // 16, 0))
-    part = core % 5
+    row = tl.where(fa, logical // 5, tl.where(fd, (i - 324) // 16, 0))
+    part = logical % 5
     if RATIO > 0:
         # The program containing word 900 independently evaluates all six
         # split flags. No cross-program reduction or atomic reset is needed.
@@ -238,7 +246,20 @@ def _write_decode_plan(
     fa_data = tl.where(col == 3, part, fa_data)
     fa_data = tl.where(col == 5, row + tail.to(tl.int32), fa_data)
     fa_data = tl.where((col == 6) & (~tail), part + 1, fa_data)
-    fa_data = tl.where(col == 7, core, fa_data)
+    fa_data = tl.where(col == 7, logical, fa_data)
+    if PACKED and RATIO > 0:
+        boundary = (core == 4) | (core == 13)
+        prev = tl.where(boundary, row - 1, 0)
+        prev_pos = tl.load(positions + prev).to(tl.int32)
+        prev_ori = tl.load(lengths + prev)
+        prev_visible = tl.where(prev < last, tl.maximum(0, tl.minimum(prev_pos + 1, used)), 0)
+        # Five tiles require a nonempty SWA segment and more than 384 compressed tokens.
+        join = boundary & (prev_ori > 0) & ((prev_visible // RATIO) > 384)
+        # Change only the beginning of the FA interval. Its end is still
+        # the end of the next row's first part, including a whole short row.
+        fa_data = tl.where(join & (col == 2), prev, fa_data)
+        fa_data = tl.where(join & (col == 3), 4, fa_data)
+        fa_data = tl.where(join & (col == 7), logical - 1, fa_data)
     value = tl.where(fa & (part < parts), fa_data, 0)
     if RATIO > 0:
         enable = fd & (parts > 1)
@@ -256,12 +277,21 @@ def _write_decode_plan(
 
 
 @triton.jit
-def _decode_plan_kernel(out, positions, lengths, seq_lens, query_start, RATIO: tl.constexpr):
-    _write_decode_plan(out, positions, lengths, seq_lens, query_start, RATIO, tl.program_id(0))
+def _decode_plan_kernel(out, positions, lengths, seq_lens, query_start, RATIO: tl.constexpr, PACKED: tl.constexpr):
+    _write_decode_plan(out, positions, lengths, seq_lens, query_start, RATIO, tl.program_id(0), PACKED)
+
+
+def _pack_boundaries(plan):
+    from .qsmla_n8 import _get_cube_core_num
+
+    cores = _get_cube_core_num(plan.device)
+    if cores < 28:
+        raise ValueError("The six-row split plan needs at least 28 resident Cube cores")
+    return cores < 30
 
 
 def build_decode_plan(out, positions, lengths, seq_lens, query_start, ratio):
-    _decode_plan_kernel[(4,)](out, positions, lengths, seq_lens, query_start, RATIO=ratio)
+    _decode_plan_kernel[(4,)](out, positions, lengths, seq_lens, query_start, RATIO=ratio, PACKED=_pack_boundaries(out))
 
 
 @triton.jit
@@ -287,14 +317,15 @@ def _decode_five(
     rem,
     full2,
     LIMIT: tl.constexpr,
+    PACKED: tl.constexpr,
 ):
     worker = tl.program_id(0)
     if worker < 4:
-        _write_decode_plan(swa, pos, lengths, seq, cu, 0, worker)
+        _write_decode_plan(swa, pos, lengths, seq, cu, 0, worker, PACKED)
     elif worker < 8:
-        _write_decode_plan(c1, pos, lengths, seq, cu, 1, worker - 4)
+        _write_decode_plan(c1, pos, lengths, seq, cu, 1, worker - 4, PACKED)
     elif worker < 12:
-        _write_decode_plan(c2, pos, lengths, seq, cu, 2, worker - 8)
+        _write_decode_plan(c2, pos, lengths, seq, cu, 2, worker - 8, PACKED)
     elif worker == 12:
         _write_qli_decode_plan(q1, index1, table1, cu1, lens1, None, LIMIT, full1)
     else:
@@ -324,6 +355,7 @@ def build_five_decode_plans(plans, positions, lengths, seq_lens, query_start, pa
         rem,
         full2,
         LIMIT=_LIMIT,
+        PACKED=_pack_boundaries(plans[0]),
     )
 
 

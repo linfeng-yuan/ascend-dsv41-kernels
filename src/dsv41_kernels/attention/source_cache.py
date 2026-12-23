@@ -4,6 +4,7 @@ from functools import cache
 
 import torch
 
+from .._internal.core_grid import TRACK_F_GRID, stream_grid
 from .._internal.sync_contract import (
     STANDALONE_SOURCE_INDEX_READY,
     STANDALONE_SOURCE_LATENT_CUBE_READY,
@@ -1332,6 +1333,7 @@ def run_source_cache_publish(
     """
     if projection_stride not in (6, 32) or cache_page_rows <= 0 or ratio not in (1, 2):
         raise ValueError("Unsupported source projection layout")
+    stream_grid(torch.npu.current_stream(), TRACK_F_GRID)
     if short_l20:
         if ratio != 1 or reindex_layout is not None:
             raise ValueError("The L20 publisher is a C1 short-graph specialization")

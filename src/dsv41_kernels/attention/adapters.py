@@ -874,6 +874,7 @@ def run_native_smla_plan_checked(
         copy_draft_plan,
         run_decode_plan,
     )
+    from .qsmla_n8 import _get_cube_core_num
 
     if plan_ratio == 0 and metadata_tokens == 5 and noncausal and window_size == 128:
         table = getattr(cache_owner, "_native_draft_smla_table", None) if cache_owner is not None else None
@@ -899,7 +900,7 @@ def run_native_smla_plan_checked(
         and ori_topk_length.is_contiguous()
         and query_start_loc.is_contiguous()
         and native_plan.numel() == 1024
-        and torch.npu.get_device_properties(native_plan.device).cube_core_num >= 30
+        and _get_cube_core_num(native_plan.device) >= 28
     ):
         if five_batch is not None and owned_plans is not None and len(owned_plans) == 3:
             pair = five_batch.get("qli:decode_table_inputs")

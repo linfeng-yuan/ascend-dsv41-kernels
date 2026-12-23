@@ -692,25 +692,35 @@ def launch_fused_decode_group(
     ``res_pong`` hold the intermediate residuals entering layer 1 and layer 2 (used
     directly by ``aux_hidden_states`` for the 3-layer ``L36..L38`` group).
     """
+    from .._internal.core_grid import stream_grid
+    from ..attention.qsmla_n8 import fused_mla_workspace_bytes
     from ..comm import wait_for_ubmem_producer
-    from .group_compose import compile_fused_decode_group
+    from .group_compose import DESC_COLS, compile_fused_decode_group
+
+    grid = stream_grid(torch.npu.current_stream(x.device))
 
     if (
-        group_spec not in _WARMED_FUSED_SPECS
+        (group_spec, grid) not in _WARMED_FUSED_SPECS
         and cpu_group is not None
         and torch.distributed.is_initialized()
         and not torch.npu.is_current_stream_capturing()
     ):
         compile_fused_decode_group(group_spec)
         torch.distributed.barrier(group=cpu_group)
-        _WARMED_FUSED_SPECS.add(group_spec)
+        _WARMED_FUSED_SPECS.add((group_spec, grid))
 
+    if desc_gm.dtype != torch.int64 or desc_gm.ndim != 2 or desc_gm.shape[1] != DESC_COLS:
+        raise ValueError(f"Track F requires int64 descriptors with {DESC_COLS} columns")
+    if not 1 <= n_layers <= desc_gm.shape[0] or desc_gm.device != x.device or not desc_gm.is_contiguous():
+        raise ValueError("Invalid Track F descriptor storage or layer count")
     rows = group_spec.layer_spec.num_tokens
     has_cmp = not group_spec.layer_spec.swa_only
+    ws_bytes, address_bytes = fused_mla_workspace_bytes(rows, not has_cmp, grid)
+    if head_mla.workspace.numel() != ws_bytes or head_mla.address_workspace.numel() < address_bytes:
+        raise ValueError("Track F requires the resident grid's MLA workspace and address table")
     experts = 128 if rows == 5 else 384
     routes = 15 if rows == 5 else 36
     slices = group_spec.layer_spec.fp4_moe.slices
-    device = x.device
     mhc_scr = x.new_empty((37120,), dtype=torch.float32)
     nres = x.new_empty((rows, 4, 5120))
     npre = x.new_empty((rows, 4), dtype=torch.float32)

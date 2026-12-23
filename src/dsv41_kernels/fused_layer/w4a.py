@@ -1,19 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Fused 32-AIC L0C->UB AttnEpilogue + UbMem Push-32 AR + MegaMHC (+RMSNorm+MXFP8).
+"""Attention epilogue, Push-32 UbMem reduction and MegaMHC.
 
-Eliminates the post-attention HBM roundtrip, separate MegaMHC kernel launch,
-and extra BlockSync barrier by fusing MegaMHC directly into the tail hot UB of
-the Push-32 AllReduce kernel:
-  - Window 1 (WO-B AIC matmul, ~4.5 us free on AIVs): 32 sub==0 AIVs preload
-    res/comb/post/pre/gamma and precompute base_res_f32; aiv 59/61/63 preload
-    scale/base.
-  - Window 2 (_wait_for_peers on aiv_id==1): all 32 sub==0 AIVs prefetch the
-    entire 1.97 MB fn weight table (60 KB/AIV, l2_cache_ctl=4).
-  - Single merged BlockSync (s5_c): serves simultaneously as the UbMem window
-    release barrier and MegaMHC Phase 1->2 barrier (zero extra BlockSync vs W1).
-  - Phase 2 (3-way parallel): RMSNorm(+MXFP8 routed_sf) || 3-AIV Dual-Token
-    Sinkhorn (aiv 59/61/63) || DONE_OFFSET + epoch+1 publish (aiv 57).
+Each of the 32 logical stripes owns 160 columns and one partial reduction
+record. A Cube and its two AIVs iterate over matching stripes before signalling
+the next phase. Only the resident odd AIVs selected by CoreGrid publish peer
+releases, advance the epoch or run the three Sinkhorn row pairs.
 """
 
 from functools import cache
@@ -58,6 +50,7 @@ from cannbotdsl.ring_buffer import RingBuffer
 from cannbotdsl.tensor import from_tensor, make_layout, make_pointer, make_tensor, tile_slice
 
 from .._internal import sync_contract
+from .._internal.core_grid import TRACK_F_GRID, TRACK_OWNERS, CoreGrid
 from ..comm.config import (
     ARRIVE_OFFSET,
     BF16_BYTES,
@@ -87,10 +80,11 @@ R_DIM = 4
 K_MHC = R_DIM * H_DIM
 OUT_C = 24
 ITERS_MHC = 20
-NUM_CORES = 32
+# P32 is the wire layout and FP32 reduction order shared by all peers.
+# Changing the physical launch count must not change this partition count.
 FP32_LANES = 64
 
-P32_W = H_DIM // NUM_CORES  # 160 = 64 + 64 + 32
+P32_W = H_DIM // TRACK_OWNERS  # 160 = 64 + 64 + 32
 P32_W_PAD = 192  # 3 * 64 FP32 lanes
 P32_ELEMS = T * P32_W
 P32_BYTES = P32_ELEMS * BF16_BYTES
@@ -104,9 +98,9 @@ FP4_CTRL_CLEAR_MASK = (1 << 56) | (1 << 48)
 
 # MegaMHC scratch layout for 32 sub==0 workers.
 PART_STRIDE = 32
-PART_FLOATS = T * NUM_CORES * PART_STRIDE  # 6 * 32 * 32 = 6144
+PART_FLOATS = T * TRACK_OWNERS * PART_STRIDE  # 6 * 32 * 32 = 6144
 RMS_OFF_FLOATS = PART_FLOATS
-RMS_FLOATS = NUM_CORES * 8  # 256
+RMS_FLOATS = TRACK_OWNERS * 8  # 256
 HIN_OFF_FLOATS = RMS_OFF_FLOATS + RMS_FLOATS
 HIN_FLOATS = T * H_DIM  # 30720
 SCRATCH_FLOATS = HIN_OFF_FLOATS + HIN_FLOATS
@@ -191,8 +185,11 @@ def _wait_for_peers(window, rank, arrive_offset, next_slot, epoch):
 
 
 @cache
-def build_w4a_stage(spec: FusedLayerSpec, *, after_mla: bool = False):
+def build_w4a_stage(spec: FusedLayerSpec, *, after_mla: bool = False, grid: CoreGrid = TRACK_F_GRID):
     """Return native W4A with explicit retained WO_A L1 views when after MLA."""
+    resident_aic = grid.num_aic
+    epoch_owner = grid.epoch_owner
+    sink_start = grid.sink_start
     num_tokens = spec.num_tokens
     quant_mode = spec.quant_mode
     n1_full = spec.back_end == BackEndKind.W4A_N1_FULL
@@ -208,8 +205,8 @@ def build_w4a_stage(spec: FusedLayerSpec, *, after_mla: bool = False):
     p32_elems = t_dim * P32_W
     p32_bytes = p32_elems * BF16_BYTES
     zb_stride = 2048
-    region_bytes = NUM_CORES * zb_stride
-    part_floats = t_dim * NUM_CORES * PART_STRIDE
+    region_bytes = TRACK_OWNERS * zb_stride
+    part_floats = t_dim * TRACK_OWNERS * PART_STRIDE
     rms_off_floats = part_floats
     hin_off_floats = rms_off_floats + RMS_FLOATS
     p2_aivs = t_dim * P2_CHUNKS
@@ -547,35 +544,36 @@ def build_w4a_stage(spec: FusedLayerSpec, *, after_mla: bool = False):
                     woa_vub = Buffer(MemLoc.UB, dt.uint8, make_layout((2048,)))
                 else:
                     woa_vub = None
-                if sub == 0:
-                    saved0 = get_ctrl()
-                    set_ctrl(saved0 & ~FP4_CTRL_CLEAR_MASK)
-                    if dsl.const_expr(n1_full):
-                        q_ub = from_tensor(woa_vub, dt.uint8, make_layout((6, 32)), offset=0)
-                        sf_ub = from_tensor(woa_vub, dt.uint32, make_layout((8,)), offset=256)
+                for owner in dsl_range(core, TRACK_OWNERS, resident_aic):
+                    if sub == 0:
+                        saved0 = get_ctrl()
+                        set_ctrl(saved0 & ~FP4_CTRL_CLEAR_MASK)
+                        if dsl.const_expr(n1_full):
+                            q_ub = from_tensor(woa_vub, dt.uint8, make_layout((6, 32)), offset=0)
+                            sf_ub = from_tensor(woa_vub, dt.uint32, make_layout((8,)), offset=256)
+                        else:
+                            q_ub = Buffer(MemLoc.UB, dt.uint8, make_layout((6, 32)))
+                            sf_ub = Buffer(MemLoc.UB, dt.uint32, make_layout((8,)))
+                        ep_woa_bf = ep_woa.next_read()
+                        _quant_woa_ep_ub(
+                            from_tensor(ep_woa_bf, dt.bfloat16, make_layout((TILE_M * 32,))),
+                            from_tensor(q_ub, dt.uint8, make_layout((192,))),
+                            sf_ub,
+                        )
+                        mem_copy(
+                            m_fp8_gm[0:t_dim, owner * 32 : (owner + 1) * 32],
+                            q_ub[0:t_dim, 0:32],
+                            options=copy_options(l2_cache_ctl=CACHE_WRITE),
+                        )
+                        mem_copy(
+                            from_tensor(mid_gm, dt.uint32, make_layout((8,)), offset=owner * 32),
+                            sf_ub,
+                            options=copy_options(l2_cache_ctl=CACHE_WRITE),
+                        )
+                        vec_pipe_barrier(PIPE.MTE3)
+                        set_ctrl(saved0)
                     else:
-                        q_ub = Buffer(MemLoc.UB, dt.uint8, make_layout((6, 32)))
-                        sf_ub = Buffer(MemLoc.UB, dt.uint32, make_layout((8,)))
-                    ep_woa_bf = ep_woa.next_read()
-                    _quant_woa_ep_ub(
-                        from_tensor(ep_woa_bf, dt.bfloat16, make_layout((TILE_M * 32,))),
-                        from_tensor(q_ub, dt.uint8, make_layout((192,))),
-                        sf_ub,
-                    )
-                    mem_copy(
-                        m_fp8_gm[0:t_dim, core * 32 : (core + 1) * 32],
-                        q_ub[0:t_dim, 0:32],
-                        options=copy_options(l2_cache_ctl=CACHE_WRITE),
-                    )
-                    mem_copy(
-                        from_tensor(mid_gm, dt.uint32, make_layout((8,)), offset=core * 32),
-                        sf_ub,
-                        options=copy_options(l2_cache_ctl=CACHE_WRITE),
-                    )
-                    vec_pipe_barrier(PIPE.MTE3)
-                    set_ctrl(saved0)
-                else:
-                    _ = ep_woa.next_read()
+                        _ = ep_woa.next_read()
                 s2_v2v = BlockSync(
                     "all_vec_to_vec", flag_id=sync_contract.W4A_S2_V2V if n1_full else sync_contract.W4A_META
                 )
@@ -621,22 +619,6 @@ def build_w4a_stage(spec: FusedLayerSpec, *, after_mla: bool = False):
                     l0c1 = from_tensor(l0c2_n1, dt.float32, make_layout((TILE_M, 32)))
                 else:
                     l0c1 = Buffer(MemLoc.L0C, dt.float32, make_layout((TILE_M, 32)))
-                if dsl.const_expr(after_mla):
-                    wa_tile = tile_slice(woa_gm.reshape(F_DIM, O_LORA), (F_DIM, 32), (0, core))
-                    mem_copy(lb1, wa_tile[1024:4096, None], options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP))
-                else:
-                    mem_copy(
-                        lb1,
-                        tile_slice(woa_gm.reshape(F_DIM, O_LORA), (F_DIM, 32), (0, core)),
-                        options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
-                    )
-                    sa_tile = (
-                        woa_sf_gm.view(dtype=dt.float8_e8m0)
-                        .reshape(64, O_LORA, 2)[0:64, core * 32 : (core + 1) * 32, 0:2]
-                        .permute(0, 2, 1)
-                        .flatten(0, 1)
-                    )
-                    mem_copy(lsb1, sa_tile, options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP))
                 s1_v2c.wait(PIPE.MTE2)
                 mem_copy(la1, x_fp8_gm, options=copy_options(l2_cache_ctl=CACHE_READ))
                 mem_copy(
@@ -644,54 +626,79 @@ def build_w4a_stage(spec: FusedLayerSpec, *, after_mla: bool = False):
                     x_sf_gm.view(dtype=dt.float8_e8m0),
                     options=copy_options(l2_cache_ctl=CACHE_READ),
                 )
-                acc1 = from_tensor(l0c1, dt.float32, make_layout((TILE_M, 32)))
-                for sk in dsl_range(woa_steps, unroll=4):
-                    aa = l0a1.next_write()
-                    bb = from_tensor(l0b_shared.next_write(), dt.float8_e4m3fn, make_layout((32, woa_kstep)))
-                    mem_copy(
-                        aa,
-                        tile_slice(la1, (TILE_M, woa_kstep), (0, sk)),
-                        options=copy_options(mx_scale=tile_slice(lsa1.permute(1, 0), (TILE_M, woa_mx), (0, sk))),
-                    )
-                    if dsl.const_expr(after_mla):
-                        if sk < 2:
+                for owner in dsl_range(core, TRACK_OWNERS, resident_aic):
+                    if dsl.const_expr(after_mla and resident_aic < TRACK_OWNERS):
+                        if owner >= resident_aic:
                             mem_copy(
-                                bb,
-                                tile_slice(pre_a, (woa_kstep, 32), (sk, 0)).permute(1, 0),
-                                options=copy_options(mx_scale=tile_slice(lsb1, (woa_mx, 32), (sk, 0))),
+                                pre_a,
+                                tile_slice(woa_gm.reshape(F_DIM, O_LORA), (1024, 32), (0, owner)),
+                                options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
                             )
+                            extra_scale = (
+                                woa_sf_gm.view(dtype=dt.float8_e8m0)
+                                .reshape(64, O_LORA, 2)[0:64, owner * 32 : (owner + 1) * 32, 0:2]
+                                .permute(0, 2, 1)
+                                .flatten(0, 1)
+                            )
+                            mem_copy(lsb1, extra_scale, options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP))
+                    if dsl.const_expr(after_mla):
+                        wa_tile = tile_slice(woa_gm.reshape(F_DIM, O_LORA), (F_DIM, 32), (0, owner))
+                        mem_copy(lb1, wa_tile[1024:4096, None], options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP))
+                    else:
+                        mem_copy(
+                            lb1,
+                            tile_slice(woa_gm.reshape(F_DIM, O_LORA), (F_DIM, 32), (0, owner)),
+                            options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
+                        )
+                        sa_tile = (
+                            woa_sf_gm.view(dtype=dt.float8_e8m0)
+                            .reshape(64, O_LORA, 2)[0:64, owner * 32 : (owner + 1) * 32, 0:2]
+                            .permute(0, 2, 1)
+                            .flatten(0, 1)
+                        )
+                        mem_copy(lsb1, sa_tile, options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP))
+                    acc1 = from_tensor(l0c1, dt.float32, make_layout((TILE_M, 32)))
+                    for sk in dsl_range(woa_steps, unroll=4):
+                        aa = l0a1.next_write()
+                        bb = from_tensor(l0b_shared.next_write(), dt.float8_e4m3fn, make_layout((32, woa_kstep)))
+                        mem_copy(
+                            aa,
+                            tile_slice(la1, (TILE_M, woa_kstep), (0, sk)),
+                            options=copy_options(mx_scale=tile_slice(lsa1.permute(1, 0), (TILE_M, woa_mx), (0, sk))),
+                        )
+                        if dsl.const_expr(after_mla):
+                            if sk < 2:
+                                mem_copy(
+                                    bb,
+                                    tile_slice(pre_a, (woa_kstep, 32), (sk, 0)).permute(1, 0),
+                                    options=copy_options(mx_scale=tile_slice(lsb1, (woa_mx, 32), (sk, 0))),
+                                )
+                            else:
+                                mem_copy(
+                                    bb,
+                                    tile_slice(lb1, (woa_kstep, 32), (sk - 2, 0)).permute(1, 0),
+                                    options=copy_options(mx_scale=tile_slice(lsb1, (woa_mx, 32), (sk, 0))),
+                                )
                         else:
                             mem_copy(
                                 bb,
-                                tile_slice(lb1, (woa_kstep, 32), (sk - 2, 0)).permute(1, 0),
+                                tile_slice(lb1, (woa_kstep, 32), (sk, 0)).permute(1, 0),
                                 options=copy_options(mx_scale=tile_slice(lsb1, (woa_mx, 32), (sk, 0))),
                             )
-                    else:
-                        mem_copy(
+                        acc1 = dsl_matmul(
+                            acc1,
+                            aa,
                             bb,
-                            tile_slice(lb1, (woa_kstep, 32), (sk, 0)).permute(1, 0),
-                            options=copy_options(mx_scale=tile_slice(lsb1, (woa_mx, 32), (sk, 0))),
+                            init=(sk == 0),
+                            mx_mode=True,
+                            unit_flag=dt.int32(3 if sk == woa_steps - 1 else 2),
                         )
-                    acc1 = dsl_matmul(
-                        acc1, aa, bb, init=(sk == 0), mx_mode=True, unit_flag=dt.int32(3 if sk == woa_steps - 1 else 2)
+                    mem_copy(
+                        ep_woa.next_write(),
+                        from_tensor(l0c1, dt.float32, make_layout((TILE_M, 32))),
+                        options=copy_options(unit_flag=3),
                     )
-                mem_copy(
-                    ep_woa.next_write(),
-                    from_tensor(l0c1, dt.float32, make_layout((TILE_M, 32))),
-                    options=copy_options(unit_flag=3),
-                )
-                mem_copy(
-                    lb2,
-                    tile_slice(wob_gm, (O_LORA // 2, P32_W), (0, core)),
-                    options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
-                )
-                sb_tile = (
-                    wob_sf_gm.view(dtype=dt.float8_e8m0)[0:16, core * P32_W : (core + 1) * P32_W, 0:2]
-                    .permute(0, 2, 1)
-                    .flatten(0, 1)
-                )
-                mem_copy(lsb2, sb_tile, options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP))
-                cube_pipe_barrier(PIPE.ALL)
+                    cube_pipe_barrier(PIPE.ALL)
 
             ep_ub = RingBuffer(MemLoc.UB, dt.bfloat16, make_layout((TILE_M, P32_W)), depth=1)
 
@@ -711,11 +718,6 @@ def build_w4a_stage(spec: FusedLayerSpec, *, after_mla: bool = False):
                     l0a2 = RingBuffer(MemLoc.L0A, dt.float8_e4m3fn, make_layout((TILE_M, 128)), depth=2)
                     l0c2 = Buffer(MemLoc.L0C, dt.float32, make_layout((TILE_M, P32_W)))
                 lb2_tail = from_tensor(lb1, dt.float8_e4m3fn, make_layout((O_LORA // 2, P32_W)), data_format="nz")
-                mem_copy(
-                    lb2_tail,
-                    tile_slice(wob_gm, (O_LORA // 2, P32_W), (1, core)),
-                    options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
-                )
                 s3_v2c.wait(PIPE.MTE2)
                 mem_copy(la2, m_fp8_gm, options=copy_options(l2_cache_ctl=CACHE_READ))
                 mem_copy(
@@ -723,264 +725,288 @@ def build_w4a_stage(spec: FusedLayerSpec, *, after_mla: bool = False):
                     m_sf_gm.view(dtype=dt.float8_e8m0),
                     options=copy_options(l2_cache_ctl=CACHE_READ),
                 )
-                acc2 = from_tensor(l0c2, dt.float32, make_layout((TILE_M, P32_W)))
-                for sk in dsl_range(4, unroll=4):
-                    if dsl.const_expr(n1_full):
-                        aa, bb = (
-                            from_tensor(l0a1.next_write(), dt.float8_e4m3fn, make_layout((TILE_M, 128))),
-                            l0b_shared.next_write(),
+                for owner in dsl_range(core, TRACK_OWNERS, resident_aic):
+                    mem_copy(
+                        lb2,
+                        tile_slice(wob_gm, (O_LORA // 2, P32_W), (0, owner)),
+                        options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
+                    )
+                    sb_tile = (
+                        wob_sf_gm.view(dtype=dt.float8_e8m0)[0:16, owner * P32_W : (owner + 1) * P32_W, 0:2]
+                        .permute(0, 2, 1)
+                        .flatten(0, 1)
+                    )
+                    mem_copy(lsb2, sb_tile, options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP))
+                    mem_copy(
+                        lb2_tail,
+                        tile_slice(wob_gm, (O_LORA // 2, P32_W), (1, owner)),
+                        options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
+                    )
+                    acc2 = from_tensor(l0c2, dt.float32, make_layout((TILE_M, P32_W)))
+                    for sk in dsl_range(4, unroll=4):
+                        if dsl.const_expr(n1_full):
+                            aa, bb = (
+                                from_tensor(l0a1.next_write(), dt.float8_e4m3fn, make_layout((TILE_M, 128))),
+                                l0b_shared.next_write(),
+                            )
+                        else:
+                            aa, bb = l0a2.next_write(), l0b_shared.next_write()
+                        mem_copy(
+                            aa,
+                            tile_slice(la2, (TILE_M, 128), (0, sk)),
+                            options=copy_options(mx_scale=tile_slice(lsa2.permute(1, 0), (TILE_M, 4), (0, sk))),
                         )
-                    else:
-                        aa, bb = l0a2.next_write(), l0b_shared.next_write()
-                    mem_copy(
-                        aa,
-                        tile_slice(la2, (TILE_M, 128), (0, sk)),
-                        options=copy_options(mx_scale=tile_slice(lsa2.permute(1, 0), (TILE_M, 4), (0, sk))),
-                    )
-                    mem_copy(
-                        bb,
-                        tile_slice(lb2, (128, P32_W), (sk, 0)).permute(1, 0),
-                        options=copy_options(mx_scale=tile_slice(lsb2, (4, P32_W), (sk, 0))),
-                    )
-                    acc2 = dsl_matmul(
-                        acc2, aa, bb, init=(sk == 0), mx_mode=True, unit_flag=dt.int32(3 if sk == 7 else 2)
-                    )
-                for kk in dsl_range(4, unroll=4):
-                    sk = kk + 4
-                    if dsl.const_expr(n1_full):
-                        aa, bb = (
-                            from_tensor(l0a1.next_write(), dt.float8_e4m3fn, make_layout((TILE_M, 128))),
-                            l0b_shared.next_write(),
+                        mem_copy(
+                            bb,
+                            tile_slice(lb2, (128, P32_W), (sk, 0)).permute(1, 0),
+                            options=copy_options(mx_scale=tile_slice(lsb2, (4, P32_W), (sk, 0))),
                         )
-                    else:
-                        aa, bb = l0a2.next_write(), l0b_shared.next_write()
-                    mem_copy(
-                        aa,
-                        tile_slice(la2, (TILE_M, 128), (0, sk)),
-                        options=copy_options(mx_scale=tile_slice(lsa2.permute(1, 0), (TILE_M, 4), (0, sk))),
-                    )
-                    mem_copy(
-                        bb,
-                        tile_slice(lb2_tail, (128, P32_W), (kk, 0)).permute(1, 0),
-                        options=copy_options(mx_scale=tile_slice(lsb2, (4, P32_W), (sk, 0))),
-                    )
-                    acc2 = dsl_matmul(
-                        acc2, aa, bb, init=(sk == 0), mx_mode=True, unit_flag=dt.int32(3 if sk == 7 else 2)
-                    )
-                mem_copy(ep_ub.next_write(), acc2, options=copy_options(unit_flag=3))
+                        acc2 = dsl_matmul(
+                            acc2, aa, bb, init=(sk == 0), mx_mode=True, unit_flag=dt.int32(3 if sk == 7 else 2)
+                        )
+                    for kk in dsl_range(4, unroll=4):
+                        sk = kk + 4
+                        if dsl.const_expr(n1_full):
+                            aa, bb = (
+                                from_tensor(l0a1.next_write(), dt.float8_e4m3fn, make_layout((TILE_M, 128))),
+                                l0b_shared.next_write(),
+                            )
+                        else:
+                            aa, bb = l0a2.next_write(), l0b_shared.next_write()
+                        mem_copy(
+                            aa,
+                            tile_slice(la2, (TILE_M, 128), (0, sk)),
+                            options=copy_options(mx_scale=tile_slice(lsa2.permute(1, 0), (TILE_M, 4), (0, sk))),
+                        )
+                        mem_copy(
+                            bb,
+                            tile_slice(lb2_tail, (128, P32_W), (kk, 0)).permute(1, 0),
+                            options=copy_options(mx_scale=tile_slice(lsb2, (4, P32_W), (sk, 0))),
+                        )
+                        acc2 = dsl_matmul(
+                            acc2, aa, bb, init=(sk == 0), mx_mode=True, unit_flag=dt.int32(3 if sk == 7 else 2)
+                        )
+                    mem_copy(ep_ub.next_write(), acc2, options=copy_options(unit_flag=3))
+                    cube_pipe_barrier(PIPE.ALL)
                 if dsl.const_expr(n1_head):
                     # OPT-58 N1-Head v3 on W4A_FRONT_PREFETCH (+0 CUBE buf_id, +0 KB extra L1! Works with OPT-59 too!)
                     cube_sync_notify(PIPE.MTE1, PIPE.MTE2, 1)
                     cube_sync_wait(PIPE.MTE1, PIPE.MTE2, 1)
                     set_mmad_direction("n")
-                    if dsl.const_expr(is_draft_n1):
-                        # 32-AIC DSPARK_GATE (N=32 x 8 K-splits=640): 4x10KB = 40KB in la1 (64KB)! +0 buf_id!
-                        sp_g = core % 8
-                        col_g = (core // 8) * 32
-                        for c_i in range_constexpr(4):
-                            gw_sl = from_tensor(la1, dt.bfloat16, make_layout((32, 160)), offset=c_i * 10240)
-                            mem_copy(
-                                gw_sl,
-                                n1_gw[col_g : col_g + 32, sp_g * 640 + c_i * 160 : sp_g * 640 + (c_i + 1) * 160],
-                                options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
-                            )
-                    elif dsl.const_expr(use_fast_gate):
-                        # 32-AIC FAST_GATE (N=48 x 4 K-splits=1280): 4x15KB in la1 (60/64KB) + 4x15KB in lb2 (60/80KB)
-                        sp_g = core % 4
-                        col_g = (core // 4) * 48
-                        for c_i in range_constexpr(2):
-                            gw_sl = from_tensor(la1, dt.bfloat16, make_layout((48, 320)), offset=c_i * 30720)
-                            mem_copy(
-                                gw_sl,
-                                n1_gw[col_g : col_g + 48, sp_g * 1280 + c_i * 320 : sp_g * 1280 + (c_i + 1) * 320],
-                                options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
-                            )
-                        for c_i in range_constexpr(2):
-                            gw_sl = from_tensor(lb2, dt.bfloat16, make_layout((48, 320)), offset=c_i * 30720)
-                            mem_copy(
-                                gw_sl,
-                                n1_gw[
-                                    col_g : col_g + 48,
-                                    sp_g * 1280 + 640 + c_i * 320 : sp_g * 1280 + 640 + (c_i + 1) * 320,
-                                ],
-                                options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
-                            )
-                    else:
-                        # 32-AIC STD_GATE (N=96 x 8 K-splits=640): 2x30KB in la1 (60/64KB) + 2x30KB in lb2 (60/80KB)
-                        sp_g = core % 8
-                        col_g = (core // 8) * 96
-                        for c_i in range_constexpr(2):
-                            gw_sl = from_tensor(la1, dt.bfloat16, make_layout((96, 160)), offset=c_i * 30720)
-                            mem_copy(
-                                gw_sl,
-                                n1_gw[col_g : col_g + 96, sp_g * 640 + c_i * 160 : sp_g * 640 + (c_i + 1) * 160],
-                                options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
-                            )
-                        for c_i in range_constexpr(2):
-                            gw_sl = from_tensor(lb2, dt.bfloat16, make_layout((96, 160)), offset=c_i * 30720)
-                            mem_copy(
-                                gw_sl,
-                                n1_gw[
-                                    col_g : col_g + 96,
-                                    sp_g * 640 + 320 + c_i * 160 : sp_g * 640 + 320 + (c_i + 1) * 160,
-                                ],
-                                options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
-                            )
-                    if dsl.const_expr(use_sh_early):
-                        if core < 24:
-                            tid_s = core // 4
-                            ks_s = core % 4
-                            sw_n1 = from_tensor(lsb2, dt.float8_e8m0, make_layout((40, 96)), offset=0)
-                            mem_copy(
-                                sw_n1,
-                                from_tensor(
-                                    n1_sa,
-                                    dt.float8_e8m0,
-                                    make_layout((20, 96, 2)),
-                                    offset=tid_s * H_DIM * 3 + ks_s * 40 * 96,
-                                    data_format="nd",
-                                )
-                                .permute(0, 2, 1)
-                                .flatten(0, 1),
-                                options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
-                            )
-                            if dsl.const_expr(pre_a is None):
-                                wsh_n1 = from_tensor(lb1, dt.float8_e4m3fn, make_layout((96, 1280)), offset=0)
-                                mem_copy(
-                                    from_tensor(wsh_n1, dt.uint8, make_layout((96 * 1280,)), data_format="nd"),
-                                    from_tensor(
-                                        n1_a,
-                                        dt.uint8,
-                                        make_layout((96 * 1280,)),
-                                        offset=tid_s * 96 * H_DIM + ks_s * 96 * 1280,
-                                    ),
-                                    options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
-                                )
-                            else:
-                                wsh_lo = from_tensor(lb1, dt.float8_e4m3fn, make_layout((96, 1024)), offset=0)
-                                wsh_hi = from_tensor(pre_a, dt.float8_e4m3fn, make_layout((96, 256)), offset=0)
-                                mem_copy(
-                                    from_tensor(wsh_lo, dt.uint8, make_layout((96 * 1024,)), data_format="nd"),
-                                    from_tensor(
-                                        n1_a,
-                                        dt.uint8,
-                                        make_layout((96 * 1024,)),
-                                        offset=tid_s * 96 * H_DIM + ks_s * 96 * 1280,
-                                    ),
-                                    options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
-                                )
-                                mem_copy(
-                                    from_tensor(wsh_hi, dt.uint8, make_layout((96 * 256,)), data_format="nd"),
-                                    from_tensor(
-                                        n1_a,
-                                        dt.uint8,
-                                        make_layout((96 * 256,)),
-                                        offset=tid_s * 96 * H_DIM + ks_s * 96 * 1280 + 96 * 1024,
-                                    ),
-                                    options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
-                                )
                     BlockSync("all_vec_to_cube", flag_id=sync_contract.W4A_N1_GATE_INPUT_READY).wait(PIPE.MTE2)
-                    if dsl.const_expr(is_draft_n1):
-                        sp_g = core % 8
-                        col_g = (core // 8) * 32
-                        aa_n1 = from_tensor(lb2, dt.bfloat16, make_layout((16, 640)), offset=0)
-                        mem_copy(aa_n1[:t_dim, None], y_bf16_gm[None, sp_g * 640 : (sp_g + 1) * 640])
-                        acc_g = from_tensor(l0c2, dt.float32, make_layout((16, 32)))
-                        for k_i in dsl_range(4):
-                            gw_sl = from_tensor(la1, dt.bfloat16, make_layout((32, 160)), offset=k_i * 10240)
-                            ax_g = from_tensor(l0a1.next_write(), dt.bfloat16, make_layout((16, 160)))
-                            bx_g = from_tensor(l0b_shared.next_write(), dt.bfloat16, make_layout((32, 160)))
-                            mem_copy(ax_g, tile_slice(aa_n1, (16, 160), (0, k_i)))
-                            mem_copy(bx_g, gw_sl)
-                            dsl_matmul(acc_g, ax_g, bx_g, init=(k_i == 0), unit_flag=dt.int32(3 if k_i == 3 else 2))
-                        mem_copy(
-                            n1_logits[None, sp_g * 128 + col_g : sp_g * 128 + col_g + 32],
-                            acc_g[:t_dim, None],
-                            options=copy_options(unit_flag=3),
-                        )
-                    elif dsl.const_expr(use_fast_gate):
-                        sp_g = core % 4
-                        col_g = (core // 4) * 48
-                        acc_g = from_tensor(l0c2, dt.float32, make_layout((16, 48)))
-                        if dsl.const_expr(not use_sh_early):
-                            aa_n1 = from_tensor(lb1, dt.bfloat16, make_layout((16, 1280)), offset=0)
-                            mem_copy(aa_n1[:t_dim, None], y_bf16_gm[None, sp_g * 1280 : (sp_g + 1) * 1280])
+                    for owner in dsl_range(core, TRACK_OWNERS, resident_aic):
+                        if dsl.const_expr(is_draft_n1):
+                            # 32-AIC DSPARK_GATE (N=32 x 8 K-splits=640): 4x10KB = 40KB in la1 (64KB)! +0 buf_id!
+                            sp_g = owner % 8
+                            col_g = (owner // 8) * 32
+                            for c_i in range_constexpr(4):
+                                gw_sl = from_tensor(la1, dt.bfloat16, make_layout((32, 160)), offset=c_i * 10240)
+                                mem_copy(
+                                    gw_sl,
+                                    n1_gw[col_g : col_g + 32, sp_g * 640 + c_i * 160 : sp_g * 640 + (c_i + 1) * 160],
+                                    options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
+                                )
+                        elif dsl.const_expr(use_fast_gate):
+                            # Eight 48-column tiles with four ordered K splits (1280 each).
+                            sp_g = owner % 4
+                            col_g = (owner // 4) * 48
                             for c_i in range_constexpr(2):
                                 gw_sl = from_tensor(la1, dt.bfloat16, make_layout((48, 320)), offset=c_i * 30720)
-                                for st in dsl_range(2):
-                                    k_i = c_i * 2 + st
-                                    ax_g = from_tensor(l0a1.next_write(), dt.bfloat16, make_layout((16, 160)))
-                                    bx_g = from_tensor(l0b_shared.next_write(), dt.bfloat16, make_layout((48, 160)))
-                                    mem_copy(ax_g, tile_slice(aa_n1, (16, 160), (0, k_i)))
-                                    mem_copy(bx_g, tile_slice(gw_sl, (48, 160), (0, st)))
-                                    dsl_matmul(acc_g, ax_g, bx_g, init=(k_i == 0), unit_flag=dt.int32(2))
+                                mem_copy(
+                                    gw_sl,
+                                    n1_gw[col_g : col_g + 48, sp_g * 1280 + c_i * 320 : sp_g * 1280 + (c_i + 1) * 320],
+                                    options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
+                                )
                             for c_i in range_constexpr(2):
                                 gw_sl = from_tensor(lb2, dt.bfloat16, make_layout((48, 320)), offset=c_i * 30720)
+                                mem_copy(
+                                    gw_sl,
+                                    n1_gw[
+                                        col_g : col_g + 48,
+                                        sp_g * 1280 + 640 + c_i * 320 : sp_g * 1280 + 640 + (c_i + 1) * 320,
+                                    ],
+                                    options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
+                                )
+                        else:
+                            # 32-AIC STD_GATE (N=96 x 8 K-splits=640): 2x30KB in la1 (60/64KB) + 2x30KB in lb2 (60/80KB)
+                            sp_g = owner % 8
+                            col_g = (owner // 8) * 96
+                            for c_i in range_constexpr(2):
+                                gw_sl = from_tensor(la1, dt.bfloat16, make_layout((96, 160)), offset=c_i * 30720)
+                                mem_copy(
+                                    gw_sl,
+                                    n1_gw[col_g : col_g + 96, sp_g * 640 + c_i * 160 : sp_g * 640 + (c_i + 1) * 160],
+                                    options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
+                                )
+                            for c_i in range_constexpr(2):
+                                gw_sl = from_tensor(lb2, dt.bfloat16, make_layout((96, 160)), offset=c_i * 30720)
+                                mem_copy(
+                                    gw_sl,
+                                    n1_gw[
+                                        col_g : col_g + 96,
+                                        sp_g * 640 + 320 + c_i * 160 : sp_g * 640 + 320 + (c_i + 1) * 160,
+                                    ],
+                                    options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
+                                )
+                        if dsl.const_expr(use_sh_early):
+                            if owner < 24:
+                                tid_s = owner // 4
+                                ks_s = owner % 4
+                                sw_n1 = from_tensor(lsb2, dt.float8_e8m0, make_layout((40, 96)), offset=0)
+                                mem_copy(
+                                    sw_n1,
+                                    from_tensor(
+                                        n1_sa,
+                                        dt.float8_e8m0,
+                                        make_layout((20, 96, 2)),
+                                        offset=tid_s * H_DIM * 3 + ks_s * 40 * 96,
+                                        data_format="nd",
+                                    )
+                                    .permute(0, 2, 1)
+                                    .flatten(0, 1),
+                                    options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
+                                )
+                                if dsl.const_expr(pre_a is None):
+                                    wsh_n1 = from_tensor(lb1, dt.float8_e4m3fn, make_layout((96, 1280)), offset=0)
+                                    mem_copy(
+                                        from_tensor(wsh_n1, dt.uint8, make_layout((96 * 1280,)), data_format="nd"),
+                                        from_tensor(
+                                            n1_a,
+                                            dt.uint8,
+                                            make_layout((96 * 1280,)),
+                                            offset=tid_s * 96 * H_DIM + ks_s * 96 * 1280,
+                                        ),
+                                        options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
+                                    )
+                                else:
+                                    wsh_lo = from_tensor(lb1, dt.float8_e4m3fn, make_layout((96, 1024)), offset=0)
+                                    wsh_hi = from_tensor(pre_a, dt.float8_e4m3fn, make_layout((96, 256)), offset=0)
+                                    mem_copy(
+                                        from_tensor(wsh_lo, dt.uint8, make_layout((96 * 1024,)), data_format="nd"),
+                                        from_tensor(
+                                            n1_a,
+                                            dt.uint8,
+                                            make_layout((96 * 1024,)),
+                                            offset=tid_s * 96 * H_DIM + ks_s * 96 * 1280,
+                                        ),
+                                        options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
+                                    )
+                                    mem_copy(
+                                        from_tensor(wsh_hi, dt.uint8, make_layout((96 * 256,)), data_format="nd"),
+                                        from_tensor(
+                                            n1_a,
+                                            dt.uint8,
+                                            make_layout((96 * 256,)),
+                                            offset=tid_s * 96 * H_DIM + ks_s * 96 * 1280 + 96 * 1024,
+                                        ),
+                                        options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
+                                    )
+                        if dsl.const_expr(is_draft_n1):
+                            sp_g = owner % 8
+                            col_g = (owner // 8) * 32
+                            aa_n1 = from_tensor(lb2, dt.bfloat16, make_layout((16, 640)), offset=0)
+                            mem_copy(aa_n1[:t_dim, None], y_bf16_gm[None, sp_g * 640 : (sp_g + 1) * 640])
+                            acc_g = from_tensor(l0c2, dt.float32, make_layout((16, 32)))
+                            for k_i in dsl_range(4):
+                                gw_sl = from_tensor(la1, dt.bfloat16, make_layout((32, 160)), offset=k_i * 10240)
+                                ax_g = from_tensor(l0a1.next_write(), dt.bfloat16, make_layout((16, 160)))
+                                bx_g = from_tensor(l0b_shared.next_write(), dt.bfloat16, make_layout((32, 160)))
+                                mem_copy(ax_g, tile_slice(aa_n1, (16, 160), (0, k_i)))
+                                mem_copy(bx_g, gw_sl)
+                                dsl_matmul(acc_g, ax_g, bx_g, init=(k_i == 0), unit_flag=dt.int32(3 if k_i == 3 else 2))
+                            mem_copy(
+                                n1_logits[None, sp_g * 128 + col_g : sp_g * 128 + col_g + 32],
+                                acc_g[:t_dim, None],
+                                options=copy_options(unit_flag=3),
+                            )
+                        elif dsl.const_expr(use_fast_gate):
+                            sp_g = owner % 4
+                            col_g = (owner // 4) * 48
+                            acc_g = from_tensor(l0c2, dt.float32, make_layout((16, 48)))
+                            if dsl.const_expr(not use_sh_early):
+                                aa_n1 = from_tensor(lb1, dt.bfloat16, make_layout((16, 1280)), offset=0)
+                                mem_copy(aa_n1[:t_dim, None], y_bf16_gm[None, sp_g * 1280 : (sp_g + 1) * 1280])
+                                for c_i in range_constexpr(2):
+                                    gw_sl = from_tensor(la1, dt.bfloat16, make_layout((48, 320)), offset=c_i * 30720)
+                                    for st in dsl_range(2):
+                                        k_i = c_i * 2 + st
+                                        ax_g = from_tensor(l0a1.next_write(), dt.bfloat16, make_layout((16, 160)))
+                                        bx_g = from_tensor(l0b_shared.next_write(), dt.bfloat16, make_layout((48, 160)))
+                                        mem_copy(ax_g, tile_slice(aa_n1, (16, 160), (0, k_i)))
+                                        mem_copy(bx_g, tile_slice(gw_sl, (48, 160), (0, st)))
+                                        dsl_matmul(acc_g, ax_g, bx_g, init=(k_i == 0), unit_flag=dt.int32(2))
+                                for c_i in range_constexpr(2):
+                                    gw_sl = from_tensor(lb2, dt.bfloat16, make_layout((48, 320)), offset=c_i * 30720)
+                                    for st in dsl_range(2):
+                                        k_i = 4 + c_i * 2 + st
+                                        ax_g = from_tensor(l0a1.next_write(), dt.bfloat16, make_layout((16, 160)))
+                                        bx_g = from_tensor(l0b_shared.next_write(), dt.bfloat16, make_layout((48, 160)))
+                                        mem_copy(ax_g, tile_slice(aa_n1, (16, 160), (0, k_i)))
+                                        mem_copy(bx_g, tile_slice(gw_sl, (48, 160), (0, st)))
+                                        dsl_matmul(
+                                            acc_g, ax_g, bx_g, init=False, unit_flag=dt.int32(3 if k_i == 7 else 2)
+                                        )
+                            else:
+                                aa_n1 = from_tensor(lb2, dt.bfloat16, make_layout((16, 640)), offset=61440)
+                                mem_copy(aa_n1[:t_dim, None], y_bf16_gm[None, sp_g * 1280 : sp_g * 1280 + 640])
+                                for c_i in range_constexpr(2):
+                                    gw_sl = from_tensor(la1, dt.bfloat16, make_layout((48, 320)), offset=c_i * 30720)
+                                    for st in dsl_range(2):
+                                        k_i = c_i * 2 + st
+                                        ax_g = from_tensor(l0a1.next_write(), dt.bfloat16, make_layout((16, 160)))
+                                        bx_g = from_tensor(l0b_shared.next_write(), dt.bfloat16, make_layout((48, 160)))
+                                        mem_copy(ax_g, tile_slice(aa_n1, (16, 160), (0, k_i)))
+                                        mem_copy(bx_g, tile_slice(gw_sl, (48, 160), (0, st)))
+                                        dsl_matmul(acc_g, ax_g, bx_g, init=(k_i == 0), unit_flag=dt.int32(2))
+                                cube_sync_notify(PIPE.MTE1, PIPE.MTE2, 1)
+                                cube_sync_wait(PIPE.MTE1, PIPE.MTE2, 1)
+                                mem_copy(aa_n1[:t_dim, None], y_bf16_gm[None, sp_g * 1280 + 640 : (sp_g + 1) * 1280])
+                                for c_i in range_constexpr(2):
+                                    gw_sl = from_tensor(lb2, dt.bfloat16, make_layout((48, 320)), offset=c_i * 30720)
+                                    for st in dsl_range(2):
+                                        k_i = c_i * 2 + st
+                                        ax_g = from_tensor(l0a1.next_write(), dt.bfloat16, make_layout((16, 160)))
+                                        bx_g = from_tensor(l0b_shared.next_write(), dt.bfloat16, make_layout((48, 160)))
+                                        mem_copy(ax_g, tile_slice(aa_n1, (16, 160), (0, k_i)))
+                                        mem_copy(bx_g, tile_slice(gw_sl, (48, 160), (0, st)))
+                                        dsl_matmul(
+                                            acc_g, ax_g, bx_g, init=False, unit_flag=dt.int32(3 if k_i == 3 else 2)
+                                        )
+                            mem_copy(
+                                n1_logits[None, sp_g * 384 + col_g : sp_g * 384 + col_g + 48],
+                                acc_g[:t_dim, None],
+                                options=copy_options(unit_flag=3),
+                            )
+                        else:
+                            sp_g = owner % 8
+                            col_g = (owner // 8) * 96
+                            aa_n1 = from_tensor(lb2, dt.bfloat16, make_layout((16, 640)), offset=61440)
+                            mem_copy(aa_n1[:t_dim, None], y_bf16_gm[None, sp_g * 640 : (sp_g + 1) * 640])
+                            acc_g = from_tensor(l0c2, dt.float32, make_layout((16, 96)))
+                            for c_i in range_constexpr(2):
+                                gw_sl = from_tensor(la1, dt.bfloat16, make_layout((96, 160)), offset=c_i * 30720)
+                                for st in dsl_range(2):
+                                    k_i = c_i * 2 + st
+                                    ax_g = from_tensor(l0a1.next_write(), dt.bfloat16, make_layout((16, 80)))
+                                    bx_g = from_tensor(l0b_shared.next_write(), dt.bfloat16, make_layout((96, 80)))
+                                    mem_copy(ax_g, tile_slice(aa_n1, (16, 80), (0, k_i)))
+                                    mem_copy(bx_g, tile_slice(gw_sl, (96, 80), (0, st)))
+                                    dsl_matmul(acc_g, ax_g, bx_g, init=(k_i == 0), unit_flag=dt.int32(2))
+                            for c_i in range_constexpr(2):
+                                gw_sl = from_tensor(lb2, dt.bfloat16, make_layout((96, 160)), offset=c_i * 30720)
                                 for st in dsl_range(2):
                                     k_i = 4 + c_i * 2 + st
-                                    ax_g = from_tensor(l0a1.next_write(), dt.bfloat16, make_layout((16, 160)))
-                                    bx_g = from_tensor(l0b_shared.next_write(), dt.bfloat16, make_layout((48, 160)))
-                                    mem_copy(ax_g, tile_slice(aa_n1, (16, 160), (0, k_i)))
-                                    mem_copy(bx_g, tile_slice(gw_sl, (48, 160), (0, st)))
+                                    ax_g = from_tensor(l0a1.next_write(), dt.bfloat16, make_layout((16, 80)))
+                                    bx_g = from_tensor(l0b_shared.next_write(), dt.bfloat16, make_layout((96, 80)))
+                                    mem_copy(ax_g, tile_slice(aa_n1, (16, 80), (0, k_i)))
+                                    mem_copy(bx_g, tile_slice(gw_sl, (96, 80), (0, st)))
                                     dsl_matmul(acc_g, ax_g, bx_g, init=False, unit_flag=dt.int32(3 if k_i == 7 else 2))
-                        else:
-                            aa_n1 = from_tensor(lb2, dt.bfloat16, make_layout((16, 640)), offset=61440)
-                            mem_copy(aa_n1[:t_dim, None], y_bf16_gm[None, sp_g * 1280 : sp_g * 1280 + 640])
-                            for c_i in range_constexpr(2):
-                                gw_sl = from_tensor(la1, dt.bfloat16, make_layout((48, 320)), offset=c_i * 30720)
-                                for st in dsl_range(2):
-                                    k_i = c_i * 2 + st
-                                    ax_g = from_tensor(l0a1.next_write(), dt.bfloat16, make_layout((16, 160)))
-                                    bx_g = from_tensor(l0b_shared.next_write(), dt.bfloat16, make_layout((48, 160)))
-                                    mem_copy(ax_g, tile_slice(aa_n1, (16, 160), (0, k_i)))
-                                    mem_copy(bx_g, tile_slice(gw_sl, (48, 160), (0, st)))
-                                    dsl_matmul(acc_g, ax_g, bx_g, init=(k_i == 0), unit_flag=dt.int32(2))
-                            cube_sync_notify(PIPE.MTE1, PIPE.MTE2, 1)
-                            cube_sync_wait(PIPE.MTE1, PIPE.MTE2, 1)
-                            mem_copy(aa_n1[:t_dim, None], y_bf16_gm[None, sp_g * 1280 + 640 : (sp_g + 1) * 1280])
-                            for c_i in range_constexpr(2):
-                                gw_sl = from_tensor(lb2, dt.bfloat16, make_layout((48, 320)), offset=c_i * 30720)
-                                for st in dsl_range(2):
-                                    k_i = c_i * 2 + st
-                                    ax_g = from_tensor(l0a1.next_write(), dt.bfloat16, make_layout((16, 160)))
-                                    bx_g = from_tensor(l0b_shared.next_write(), dt.bfloat16, make_layout((48, 160)))
-                                    mem_copy(ax_g, tile_slice(aa_n1, (16, 160), (0, k_i)))
-                                    mem_copy(bx_g, tile_slice(gw_sl, (48, 160), (0, st)))
-                                    dsl_matmul(acc_g, ax_g, bx_g, init=False, unit_flag=dt.int32(3 if k_i == 3 else 2))
-                        mem_copy(
-                            n1_logits[None, sp_g * 384 + col_g : sp_g * 384 + col_g + 48],
-                            acc_g[:t_dim, None],
-                            options=copy_options(unit_flag=3),
-                        )
-                    else:
-                        sp_g = core % 8
-                        col_g = (core // 8) * 96
-                        aa_n1 = from_tensor(lb2, dt.bfloat16, make_layout((16, 640)), offset=61440)
-                        mem_copy(aa_n1[:t_dim, None], y_bf16_gm[None, sp_g * 640 : (sp_g + 1) * 640])
-                        acc_g = from_tensor(l0c2, dt.float32, make_layout((16, 96)))
-                        for c_i in range_constexpr(2):
-                            gw_sl = from_tensor(la1, dt.bfloat16, make_layout((96, 160)), offset=c_i * 30720)
-                            for st in dsl_range(2):
-                                k_i = c_i * 2 + st
-                                ax_g = from_tensor(l0a1.next_write(), dt.bfloat16, make_layout((16, 80)))
-                                bx_g = from_tensor(l0b_shared.next_write(), dt.bfloat16, make_layout((96, 80)))
-                                mem_copy(ax_g, tile_slice(aa_n1, (16, 80), (0, k_i)))
-                                mem_copy(bx_g, tile_slice(gw_sl, (96, 80), (0, st)))
-                                dsl_matmul(acc_g, ax_g, bx_g, init=(k_i == 0), unit_flag=dt.int32(2))
-                        for c_i in range_constexpr(2):
-                            gw_sl = from_tensor(lb2, dt.bfloat16, make_layout((96, 160)), offset=c_i * 30720)
-                            for st in dsl_range(2):
-                                k_i = 4 + c_i * 2 + st
-                                ax_g = from_tensor(l0a1.next_write(), dt.bfloat16, make_layout((16, 80)))
-                                bx_g = from_tensor(l0b_shared.next_write(), dt.bfloat16, make_layout((96, 80)))
-                                mem_copy(ax_g, tile_slice(aa_n1, (16, 80), (0, k_i)))
-                                mem_copy(bx_g, tile_slice(gw_sl, (96, 80), (0, st)))
-                                dsl_matmul(acc_g, ax_g, bx_g, init=False, unit_flag=dt.int32(3 if k_i == 7 else 2))
-                        mem_copy(
-                            n1_logits[None, sp_g * 384 + col_g : sp_g * 384 + col_g + 96],
-                            acc_g[:t_dim, None],
-                            options=copy_options(unit_flag=3),
-                        )
+                            mem_copy(
+                                n1_logits[None, sp_g * 384 + col_g : sp_g * 384 + col_g + 96],
+                                acc_g[:t_dim, None],
+                                options=copy_options(unit_flag=3),
+                            )
+                        cube_pipe_barrier(PIPE.ALL)
                     BlockSync("all_cube_to_vec", flag_id=sync_contract.W4A_N1_GATE_LOGITS).arrive(PIPE.FIXPIPE)
                     cube_sync_notify(PIPE.FIXPIPE, PIPE.M, 2)
                     cube_sync_wait(PIPE.FIXPIPE, PIPE.M, 2)
@@ -1445,9 +1471,6 @@ def build_w4a_stage(spec: FusedLayerSpec, *, after_mla: bool = False):
             mem_copy(from_tensor(peers, dt.uint32, make_layout((2 * WORLD_SIZE,))), _peer_table(window))
             _dma_to_scalar()
 
-            c_off = core * P32_W
-            slice_off = core * zb_stride
-
             rows = Buffer(MemLoc.UB, dt.bfloat16, make_layout((WORLD_SIZE * p32_elems + 64,)))
             _buf_raw = rows
             _buf = from_tensor(rows, dt.bfloat16, make_layout((p32_elems,)))
@@ -1468,250 +1491,120 @@ def build_w4a_stage(spec: FusedLayerSpec, *, after_mla: bool = False):
                 sc_ub = Buffer(MemLoc.UB, dt.float32, make_layout((8,)))
                 bs_ub = Buffer(MemLoc.UB, dt.float32, make_layout((32,)))
 
-            if sub == 0:
-                res_raw = Buffer(MemLoc.UB, dt.bfloat16, make_layout((t_dim * R_DIM * P32_W + 64,)))
-                if dsl.const_expr(n1_full):
-                    comb_ub = from_tensor(w4a_cold_ub, dt.float32, make_layout((t_dim * 16,)), offset=960)
-                else:
-                    comb_ub = Buffer(MemLoc.UB, dt.float32, make_layout((t_dim * 16,)))
-                mem_copy(
-                    from_tensor(res_raw, dt.bfloat16, make_layout((t_dim * R_DIM, P32_W))),
-                    res_gm.reshape(t_dim * R_DIM, H_DIM)[0 : t_dim * R_DIM, c_off : c_off + P32_W],
-                )
-                mem_copy(comb_ub, from_tensor(comb_gm, dt.float32, make_layout((t_dim * 16,))))
-                mem_copy(post_ub[0 : t_dim * R_DIM], from_tensor(post_gm, dt.float32, make_layout((t_dim * R_DIM,))))
-                mem_copy(pre_ub[0 : t_dim * R_DIM], from_tensor(pre_gm, dt.float32, make_layout((t_dim * R_DIM,))))
-                if dsl.const_expr(not use_p2_quant_path):
+            # Publish and consume the same logical stripe on every TP rank.
+            # No global arrival can be issued inside this owner loop.
+            for owner in dsl_range(core, TRACK_OWNERS, resident_aic):
+                c_off = owner * P32_W
+                slice_off = owner * zb_stride
+                if sub == 0:
+                    res_raw = Buffer(MemLoc.UB, dt.bfloat16, make_layout((t_dim * R_DIM * P32_W + 64,)))
+                    if dsl.const_expr(n1_full):
+                        comb_ub = from_tensor(w4a_cold_ub, dt.float32, make_layout((t_dim * 16,)), offset=960)
+                    else:
+                        comb_ub = Buffer(MemLoc.UB, dt.float32, make_layout((t_dim * 16,)))
                     mem_copy(
-                        from_tensor(gamma_raw, dt.bfloat16, make_layout((P32_W,))), gamma_gm[c_off : c_off + P32_W]
+                        from_tensor(res_raw, dt.bfloat16, make_layout((t_dim * R_DIM, P32_W))),
+                        res_gm.reshape(t_dim * R_DIM, H_DIM)[0 : t_dim * R_DIM, c_off : c_off + P32_W],
                     )
-                vec_pipe_barrier(PIPE.ALL)
+                    mem_copy(comb_ub, from_tensor(comb_gm, dt.float32, make_layout((t_dim * 16,))))
+                    mem_copy(
+                        post_ub[0 : t_dim * R_DIM], from_tensor(post_gm, dt.float32, make_layout((t_dim * R_DIM,)))
+                    )
+                    mem_copy(pre_ub[0 : t_dim * R_DIM], from_tensor(pre_gm, dt.float32, make_layout((t_dim * R_DIM,))))
+                    if dsl.const_expr(not use_p2_quant_path):
+                        mem_copy(
+                            from_tensor(gamma_raw, dt.bfloat16, make_layout((P32_W,))), gamma_gm[c_off : c_off + P32_W]
+                        )
+                    vec_pipe_barrier(PIPE.ALL)
 
-                with vf(mode="simd"):
-                    fm = reg.full_mask()
-                    vl32 = reg.create_mask("vl32", elem_bits=32)
-                    z0 = reg.vdups(dt.float32(0.0), dtype=dt.float32)
-                    for t in dsl_range(t_dim):
-                        t_r = t * R_DIM * P32_W
-                        r0_0 = reg.vcast(
-                            reg.vload_unpack(res_raw, t_r + 0, unpack_mode=reg.UnpackMode.B16_TO_B32),
-                            dt.float32,
-                            mask=fm,
-                        )
-                        r0_1 = reg.vcast(
-                            reg.vload_unpack(res_raw, t_r + 64, unpack_mode=reg.UnpackMode.B16_TO_B32),
-                            dt.float32,
-                            mask=fm,
-                        )
-                        r0_2 = reg.vcast(
-                            reg.vload_unpack(res_raw, t_r + 128, unpack_mode=reg.UnpackMode.B16_TO_B32),
-                            dt.float32,
-                            mask=vl32,
-                        )
-                        r1_0 = reg.vcast(
-                            reg.vload_unpack(res_raw, t_r + P32_W + 0, unpack_mode=reg.UnpackMode.B16_TO_B32),
-                            dt.float32,
-                            mask=fm,
-                        )
-                        r1_1 = reg.vcast(
-                            reg.vload_unpack(res_raw, t_r + P32_W + 64, unpack_mode=reg.UnpackMode.B16_TO_B32),
-                            dt.float32,
-                            mask=fm,
-                        )
-                        r1_2 = reg.vcast(
-                            reg.vload_unpack(res_raw, t_r + P32_W + 128, unpack_mode=reg.UnpackMode.B16_TO_B32),
-                            dt.float32,
-                            mask=vl32,
-                        )
-                        r2_0 = reg.vcast(
-                            reg.vload_unpack(res_raw, t_r + 2 * P32_W + 0, unpack_mode=reg.UnpackMode.B16_TO_B32),
-                            dt.float32,
-                            mask=fm,
-                        )
-                        r2_1 = reg.vcast(
-                            reg.vload_unpack(res_raw, t_r + 2 * P32_W + 64, unpack_mode=reg.UnpackMode.B16_TO_B32),
-                            dt.float32,
-                            mask=fm,
-                        )
-                        r2_2 = reg.vcast(
-                            reg.vload_unpack(res_raw, t_r + 2 * P32_W + 128, unpack_mode=reg.UnpackMode.B16_TO_B32),
-                            dt.float32,
-                            mask=vl32,
-                        )
-                        r3_0 = reg.vcast(
-                            reg.vload_unpack(res_raw, t_r + 3 * P32_W + 0, unpack_mode=reg.UnpackMode.B16_TO_B32),
-                            dt.float32,
-                            mask=fm,
-                        )
-                        r3_1 = reg.vcast(
-                            reg.vload_unpack(res_raw, t_r + 3 * P32_W + 64, unpack_mode=reg.UnpackMode.B16_TO_B32),
-                            dt.float32,
-                            mask=fm,
-                        )
-                        r3_2 = reg.vcast(
-                            reg.vload_unpack(res_raw, t_r + 3 * P32_W + 128, unpack_mode=reg.UnpackMode.B16_TO_B32),
-                            dt.float32,
-                            mask=vl32,
-                        )
-                        for r in dsl_range(R_DIM):
-                            c0 = reg.vload_broadcast(comb_ub, t * 16 + r)
-                            c1 = reg.vload_broadcast(comb_ub, t * 16 + 4 + r)
-                            c2 = reg.vload_broadcast(comb_ub, t * 16 + 8 + r)
-                            c3 = reg.vload_broadcast(comb_ub, t * 16 + 12 + r)
-                            b0 = reg.vmula(
-                                reg.vmula(reg.vmula(reg.vmul(r0_0, c0, mask=fm), r1_0, c1, mask=fm), r2_0, c2, mask=fm),
-                                r3_0,
-                                c3,
+                    with vf(mode="simd"):
+                        fm = reg.full_mask()
+                        vl32 = reg.create_mask("vl32", elem_bits=32)
+                        z0 = reg.vdups(dt.float32(0.0), dtype=dt.float32)
+                        for t in dsl_range(t_dim):
+                            t_r = t * R_DIM * P32_W
+                            r0_0 = reg.vcast(
+                                reg.vload_unpack(res_raw, t_r + 0, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                dt.float32,
                                 mask=fm,
                             )
-                            b1 = reg.vmula(
-                                reg.vmula(reg.vmula(reg.vmul(r0_1, c0, mask=fm), r1_1, c1, mask=fm), r2_1, c2, mask=fm),
-                                r3_1,
-                                c3,
+                            r0_1 = reg.vcast(
+                                reg.vload_unpack(res_raw, t_r + 64, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                dt.float32,
                                 mask=fm,
                             )
-                            b2 = reg.vmula(
-                                reg.vmula(
-                                    reg.vmula(reg.vmul(r0_2, c0, mask=vl32), r1_2, c1, mask=vl32), r2_2, c2, mask=vl32
-                                ),
-                                r3_2,
-                                c3,
+                            r0_2 = reg.vcast(
+                                reg.vload_unpack(res_raw, t_r + 128, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                dt.float32,
                                 mask=vl32,
                             )
-                            b2 = reg.vselect(b2, z0, cond_mask=vl32)
-                            nr_off = (r * t_dim + t) * P32_W_PAD
-                            reg.vstore(nr_f32, nr_off + 0, b0, fm)
-                            reg.vstore(nr_f32, nr_off + 64, b1, fm)
-                            reg.vstore(nr_f32, nr_off + 128, b2, fm)
-                    reg.vmem_bar(mode="vst_vld")
-
-                ep_bf = ep_ub.next_read()
-                ep_bf_flat = from_tensor(ep_bf, dt.bfloat16, make_layout((p32_elems,)))
-                mem_copy(from_tensor(rows, dt.bfloat16, make_layout((p32_elems,)), offset=rank * p32_bytes), ep_bf_flat)
-                ll_tok_s = (dt.uint64(0x5A3CE719) << 32) | (epoch & dt.uint64(0xFFFFFFFF))
-                loc_self = DATA_OFFSET + slot * SLOT_BYTES + rank * region_bytes + slice_off
-                mem_copy(
-                    from_tensor(window, dt.bfloat16, make_layout((p32_elems,)), offset=loc_self),
-                    ep_bf_flat,
-                    options=copy_options(l2_cache_ctl=CACHE_WRITE),
-                )
-                for step in range_constexpr(1, WORLD_SIZE):
-                    peer = rank ^ step
-                    dst_addr = dt.int64(peers[peer]) + DATA_OFFSET + slot * SLOT_BYTES + rank * region_bytes + slice_off
-                    mem_copy(
-                        _gm_view(dst_addr, p32_elems, dt.bfloat16),
-                        ep_bf_flat,
-                        options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
-                    )
-                vec_pipe_barrier(PIPE.MTE3)
-                vec_sync_notify(PIPE.MTE3, PIPE.S, 2)
-                vec_sync_wait(PIPE.MTE3, PIPE.S, 2)
-                scalar.vec_store_bypass(
-                    from_tensor(window, dt.uint64, make_layout((1,)), offset=loc_self + p32_bytes).ptr(0), ll_tok_s
-                )
-                for step in range_constexpr(1, WORLD_SIZE):
-                    peer = rank ^ step
-                    dst_addr = dt.int64(peers[peer]) + DATA_OFFSET + slot * SLOT_BYTES + rank * region_bytes + slice_off
-                    scalar.vec_store_bypass(_gm_view(dst_addr + p32_bytes, 1, dt.uint64).ptr(0), ll_tok_s)
-                scalar.data_barrier(scope="gm")
-            else:
-                if aiv_id >= 59:
-                    mem_copy(sc_ub[0:3], scale_gm[0:3])
-                    mem_copy(bs_ub[0:OUT_C], base_gm[0:OUT_C])
-                res_raw1 = from_tensor(fn_raw, dt.bfloat16, make_layout((t_dim * R_DIM * P32_W + 64,)), offset=0)
-                comb_ub1 = from_tensor(fn_raw, dt.float32, make_layout((128,)), offset=8192)
-                mem_copy(
-                    from_tensor(res_raw1, dt.bfloat16, make_layout((t_dim * R_DIM, P32_W))),
-                    res_gm.reshape(t_dim * R_DIM, H_DIM)[0 : t_dim * R_DIM, c_off : c_off + P32_W],
-                )
-                mem_copy(comb_ub1[0 : t_dim * 16], comb_gm.reshape(t_dim * 16)[0 : t_dim * 16])
-                mem_copy(post_ub[0 : t_dim * R_DIM], post_gm.reshape(t_dim * R_DIM)[0 : t_dim * R_DIM])
-                vec_pipe_barrier(PIPE.ALL)
-                with vf(mode="simd"):
-                    fm = reg.full_mask()
-                    vl32 = reg.create_mask("vl32", elem_bits=32)
-                    z0 = reg.vdups(dt.float32(0.0), dtype=dt.float32)
-                    for t in dsl_range(t_dim):
-                        t_r = t * R_DIM * P32_W
-                        r0_0 = reg.vcast(
-                            reg.vload_unpack(res_raw1, t_r + 0 * P32_W + 0, unpack_mode=reg.UnpackMode.B16_TO_B32),
-                            dt.float32,
-                            mask=fm,
-                        )
-                        r0_1 = reg.vcast(
-                            reg.vload_unpack(res_raw1, t_r + 0 * P32_W + 64, unpack_mode=reg.UnpackMode.B16_TO_B32),
-                            dt.float32,
-                            mask=fm,
-                        )
-                        r0_2 = reg.vcast(
-                            reg.vload_unpack(res_raw1, t_r + 0 * P32_W + 128, unpack_mode=reg.UnpackMode.B16_TO_B32),
-                            dt.float32,
-                            mask=vl32,
-                        )
-                        r1_0 = reg.vcast(
-                            reg.vload_unpack(res_raw1, t_r + 1 * P32_W + 0, unpack_mode=reg.UnpackMode.B16_TO_B32),
-                            dt.float32,
-                            mask=fm,
-                        )
-                        r1_1 = reg.vcast(
-                            reg.vload_unpack(res_raw1, t_r + 1 * P32_W + 64, unpack_mode=reg.UnpackMode.B16_TO_B32),
-                            dt.float32,
-                            mask=fm,
-                        )
-                        r1_2 = reg.vcast(
-                            reg.vload_unpack(res_raw1, t_r + 1 * P32_W + 128, unpack_mode=reg.UnpackMode.B16_TO_B32),
-                            dt.float32,
-                            mask=vl32,
-                        )
-                        r2_0 = reg.vcast(
-                            reg.vload_unpack(res_raw1, t_r + 2 * P32_W + 0, unpack_mode=reg.UnpackMode.B16_TO_B32),
-                            dt.float32,
-                            mask=fm,
-                        )
-                        r2_1 = reg.vcast(
-                            reg.vload_unpack(res_raw1, t_r + 2 * P32_W + 64, unpack_mode=reg.UnpackMode.B16_TO_B32),
-                            dt.float32,
-                            mask=fm,
-                        )
-                        r2_2 = reg.vcast(
-                            reg.vload_unpack(res_raw1, t_r + 2 * P32_W + 128, unpack_mode=reg.UnpackMode.B16_TO_B32),
-                            dt.float32,
-                            mask=vl32,
-                        )
-                        r3_0 = reg.vcast(
-                            reg.vload_unpack(res_raw1, t_r + 3 * P32_W + 0, unpack_mode=reg.UnpackMode.B16_TO_B32),
-                            dt.float32,
-                            mask=fm,
-                        )
-                        r3_1 = reg.vcast(
-                            reg.vload_unpack(res_raw1, t_r + 3 * P32_W + 64, unpack_mode=reg.UnpackMode.B16_TO_B32),
-                            dt.float32,
-                            mask=fm,
-                        )
-                        r3_2 = reg.vcast(
-                            reg.vload_unpack(res_raw1, t_r + 3 * P32_W + 128, unpack_mode=reg.UnpackMode.B16_TO_B32),
-                            dt.float32,
-                            mask=vl32,
-                        )
-                        for r in dsl_range(R_DIM):
-                            c0 = reg.vload_broadcast(comb_ub1, t * 16 + 0 + r)
-                            c1 = reg.vload_broadcast(comb_ub1, t * 16 + 4 + r)
-                            c2 = reg.vload_broadcast(comb_ub1, t * 16 + 8 + r)
-                            c3 = reg.vload_broadcast(comb_ub1, t * 16 + 12 + r)
-                            b0 = reg.vmula(
-                                reg.vmula(reg.vmula(reg.vmul(r0_0, c0, mask=fm), r1_0, c1, mask=fm), r2_0, c2, mask=fm),
-                                r3_0,
-                                c3,
+                            r1_0 = reg.vcast(
+                                reg.vload_unpack(res_raw, t_r + P32_W + 0, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                dt.float32,
                                 mask=fm,
                             )
-                            b1 = reg.vmula(
-                                reg.vmula(reg.vmula(reg.vmul(r0_1, c0, mask=fm), r1_1, c1, mask=fm), r2_1, c2, mask=fm),
-                                r3_1,
-                                c3,
+                            r1_1 = reg.vcast(
+                                reg.vload_unpack(res_raw, t_r + P32_W + 64, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                dt.float32,
                                 mask=fm,
                             )
-                            b2 = reg.vselect(
-                                reg.vmula(
+                            r1_2 = reg.vcast(
+                                reg.vload_unpack(res_raw, t_r + P32_W + 128, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                dt.float32,
+                                mask=vl32,
+                            )
+                            r2_0 = reg.vcast(
+                                reg.vload_unpack(res_raw, t_r + 2 * P32_W + 0, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                dt.float32,
+                                mask=fm,
+                            )
+                            r2_1 = reg.vcast(
+                                reg.vload_unpack(res_raw, t_r + 2 * P32_W + 64, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                dt.float32,
+                                mask=fm,
+                            )
+                            r2_2 = reg.vcast(
+                                reg.vload_unpack(res_raw, t_r + 2 * P32_W + 128, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                dt.float32,
+                                mask=vl32,
+                            )
+                            r3_0 = reg.vcast(
+                                reg.vload_unpack(res_raw, t_r + 3 * P32_W + 0, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                dt.float32,
+                                mask=fm,
+                            )
+                            r3_1 = reg.vcast(
+                                reg.vload_unpack(res_raw, t_r + 3 * P32_W + 64, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                dt.float32,
+                                mask=fm,
+                            )
+                            r3_2 = reg.vcast(
+                                reg.vload_unpack(res_raw, t_r + 3 * P32_W + 128, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                dt.float32,
+                                mask=vl32,
+                            )
+                            for r in dsl_range(R_DIM):
+                                c0 = reg.vload_broadcast(comb_ub, t * 16 + r)
+                                c1 = reg.vload_broadcast(comb_ub, t * 16 + 4 + r)
+                                c2 = reg.vload_broadcast(comb_ub, t * 16 + 8 + r)
+                                c3 = reg.vload_broadcast(comb_ub, t * 16 + 12 + r)
+                                b0 = reg.vmula(
+                                    reg.vmula(
+                                        reg.vmula(reg.vmul(r0_0, c0, mask=fm), r1_0, c1, mask=fm), r2_0, c2, mask=fm
+                                    ),
+                                    r3_0,
+                                    c3,
+                                    mask=fm,
+                                )
+                                b1 = reg.vmula(
+                                    reg.vmula(
+                                        reg.vmula(reg.vmul(r0_1, c0, mask=fm), r1_1, c1, mask=fm), r2_1, c2, mask=fm
+                                    ),
+                                    r3_1,
+                                    c3,
+                                    mask=fm,
+                                )
+                                b2 = reg.vmula(
                                     reg.vmula(
                                         reg.vmula(reg.vmul(r0_2, c0, mask=vl32), r1_2, c1, mask=vl32),
                                         r2_2,
@@ -1721,560 +1614,752 @@ def build_w4a_stage(spec: FusedLayerSpec, *, after_mla: bool = False):
                                     r3_2,
                                     c3,
                                     mask=vl32,
-                                ),
-                                z0,
-                                cond_mask=vl32,
-                            )
-                            nr_off = (r * t_dim + t) * P32_W_PAD
-                            reg.vstore(nr_f32, nr_off + 0, b0, fm)
-                            reg.vstore(nr_f32, nr_off + 64, b1, fm)
-                            reg.vstore(nr_f32, nr_off + 128, b2, fm)
-                    reg.vmem_bar(mode="vst_vld")
+                                )
+                                b2 = reg.vselect(b2, z0, cond_mask=vl32)
+                                nr_off = (r * t_dim + t) * P32_W_PAD
+                                reg.vstore(nr_f32, nr_off + 0, b0, fm)
+                                reg.vstore(nr_f32, nr_off + 64, b1, fm)
+                                reg.vstore(nr_f32, nr_off + 128, b2, fm)
+                        reg.vmem_bar(mode="vst_vld")
 
-            ll_tok_r = (dt.uint64(0x5A3CE719) << 32) | (epoch & dt.uint64(0xFFFFFFFF))
-            release = DONE_OFFSET + ((slot + 1) & (NUM_SLOTS - 1)) * FLAG_ROW_BYTES
-            previous = dt.uint64(0)
-            if epoch >= dt.uint64(NUM_SLOTS):
-                previous = epoch - dt.uint64(NUM_SLOTS - 1)
-            if sub == 1:
-                w_eff = Buffer(MemLoc.UB, dt.float32, make_layout((t_dim * OUT_C * P32_W,)))
-                pl_aux = Buffer(MemLoc.UB, dt.float32, make_layout((t_dim * P32_W_PAD + t_dim * PART_STRIDE + 16,)))
-                u_nr_ub = from_tensor(pl_aux, dt.float32, make_layout((t_dim * P32_W_PAD,)), offset=0)
-                part_pl = from_tensor(
-                    pl_aux, dt.float32, make_layout((t_dim * PART_STRIDE,)), offset=t_dim * P32_W_PAD * 4
-                )
-                ss_base_ub = from_tensor(
-                    pl_aux, dt.float32, make_layout((8,)), offset=(t_dim * P32_W_PAD + t_dim * PART_STRIDE) * 4
-                )
-                p2_ub = from_tensor(
-                    pl_aux, dt.float32, make_layout((8,)), offset=(t_dim * P32_W_PAD + t_dim * PART_STRIDE + 8) * 4
-                )
-                fn_all = from_tensor(fn_raw, dt.float32, make_layout((R_DIM * OUT_C, P32_W)))
-                for r in range(R_DIM):
-                    src_fn = from_tensor(
-                        fn_gm,
-                        dt.float32,
-                        make_layout((OUT_C, P32_W), stride=(K_MHC, 1)),
-                        offset=(r * H_DIM + c_off) * 4,
-                    )
+                    ep_bf = ep_ub.next_read()
+                    ep_bf_flat = from_tensor(ep_bf, dt.bfloat16, make_layout((p32_elems,)))
                     mem_copy(
-                        fn_all[r * OUT_C : (r + 1) * OUT_C, 0:P32_W],
-                        src_fn,
-                        options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
+                        from_tensor(rows, dt.bfloat16, make_layout((p32_elems,)), offset=rank * p32_bytes), ep_bf_flat
                     )
-                with vf(mode="simd"):
-                    fm = reg.full_mask()
-                    vl32 = reg.create_mask("vl32", elem_bits=32)
-                    z0 = reg.vdups(dt.float32(0.0), dtype=dt.float32)
-                    two = reg.vdups(dt.float32(2.0), dtype=dt.float32)
-                    for t in dsl_range(t_dim):
-                        p0 = reg.vload_broadcast(post_ub, t * 4 + 0)
-                        p1 = reg.vload_broadcast(post_ub, t * 4 + 1)
-                        p2 = reg.vload_broadcast(post_ub, t * 4 + 2)
-                        p3 = reg.vload_broadcast(post_ub, t * 4 + 3)
-                        p2_s = reg.vmula(
-                            reg.vmula(reg.vmula(reg.vmul(p0, p0, mask=fm), p1, p1, mask=fm), p2, p2, mask=fm),
-                            p3,
-                            p3,
-                            mask=fm,
+                    ll_tok_s = (dt.uint64(0x5A3CE719) << 32) | (epoch & dt.uint64(0xFFFFFFFF))
+                    loc_self = DATA_OFFSET + slot * SLOT_BYTES + rank * region_bytes + slice_off
+                    mem_copy(
+                        from_tensor(window, dt.bfloat16, make_layout((p32_elems,)), offset=loc_self),
+                        ep_bf_flat,
+                        options=copy_options(l2_cache_ctl=CACHE_WRITE),
+                    )
+                    for step in range_constexpr(1, WORLD_SIZE):
+                        peer = rank ^ step
+                        dst_addr = (
+                            dt.int64(peers[peer]) + DATA_OFFSET + slot * SLOT_BYTES + rank * region_bytes + slice_off
                         )
-                        reg.vstore_first(p2_ub, t, p2_s)
-                        nr0, nr1, nr2, nr3 = (
-                            (0 * t_dim + t) * P32_W_PAD,
-                            (1 * t_dim + t) * P32_W_PAD,
-                            (2 * t_dim + t) * P32_W_PAD,
-                            (3 * t_dim + t) * P32_W_PAD,
+                        mem_copy(
+                            _gm_view(dst_addr, p32_elems, dt.bfloat16),
+                            ep_bf_flat,
+                            options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
                         )
-                        a0_0, a0_1, a0_2 = (
-                            reg.vload(nr_f32, nr0 + 0),
-                            reg.vload(nr_f32, nr0 + 64),
-                            reg.vload(nr_f32, nr0 + 128),
+                    vec_pipe_barrier(PIPE.MTE3)
+                    vec_sync_notify(PIPE.MTE3, PIPE.S, 2)
+                    vec_sync_wait(PIPE.MTE3, PIPE.S, 2)
+                    scalar.vec_store_bypass(
+                        from_tensor(window, dt.uint64, make_layout((1,)), offset=loc_self + p32_bytes).ptr(0), ll_tok_s
+                    )
+                    for step in range_constexpr(1, WORLD_SIZE):
+                        peer = rank ^ step
+                        dst_addr = (
+                            dt.int64(peers[peer]) + DATA_OFFSET + slot * SLOT_BYTES + rank * region_bytes + slice_off
                         )
-                        a1_0, a1_1, a1_2 = (
-                            reg.vload(nr_f32, nr1 + 0),
-                            reg.vload(nr_f32, nr1 + 64),
-                            reg.vload(nr_f32, nr1 + 128),
-                        )
-                        a2_0, a2_1, a2_2 = (
-                            reg.vload(nr_f32, nr2 + 0),
-                            reg.vload(nr_f32, nr2 + 64),
-                            reg.vload(nr_f32, nr2 + 128),
-                        )
-                        a3_0, a3_1, a3_2 = (
-                            reg.vload(nr_f32, nr3 + 0),
-                            reg.vload(nr_f32, nr3 + 64),
-                            reg.vload(nr_f32, nr3 + 128),
-                        )
-                        ss_b = reg.vmula(
-                            reg.vmula(reg.vmul(a0_0, a0_0, mask=fm), a0_1, a0_1, mask=fm), a0_2, a0_2, mask=fm
-                        )
-                        ss_b = reg.vmula(
-                            reg.vmula(reg.vmula(ss_b, a1_0, a1_0, mask=fm), a1_1, a1_1, mask=fm), a1_2, a1_2, mask=fm
-                        )
-                        ss_b = reg.vmula(
-                            reg.vmula(reg.vmula(ss_b, a2_0, a2_0, mask=fm), a2_1, a2_1, mask=fm), a2_2, a2_2, mask=fm
-                        )
-                        ss_b = reg.vmula(
-                            reg.vmula(reg.vmula(ss_b, a3_0, a3_0, mask=fm), a3_1, a3_1, mask=fm), a3_2, a3_2, mask=fm
-                        )
-                        reg.vstore_first(ss_base_ub, t, reg.vreduce_sum(ss_b, mask=fm))
-                        u0 = reg.vmul(
-                            two,
-                            reg.vmula(
-                                reg.vmula(reg.vmula(reg.vmul(a0_0, p0, mask=fm), a1_0, p1, mask=fm), a2_0, p2, mask=fm),
-                                a3_0,
-                                p3,
+                        scalar.vec_store_bypass(_gm_view(dst_addr + p32_bytes, 1, dt.uint64).ptr(0), ll_tok_s)
+                    scalar.data_barrier(scope="gm")
+                else:
+                    if aiv_id >= sink_start:
+                        mem_copy(sc_ub[0:3], scale_gm[0:3])
+                        mem_copy(bs_ub[0:OUT_C], base_gm[0:OUT_C])
+                    res_raw1 = from_tensor(fn_raw, dt.bfloat16, make_layout((t_dim * R_DIM * P32_W + 64,)), offset=0)
+                    comb_ub1 = from_tensor(fn_raw, dt.float32, make_layout((128,)), offset=8192)
+                    mem_copy(
+                        from_tensor(res_raw1, dt.bfloat16, make_layout((t_dim * R_DIM, P32_W))),
+                        res_gm.reshape(t_dim * R_DIM, H_DIM)[0 : t_dim * R_DIM, c_off : c_off + P32_W],
+                    )
+                    mem_copy(comb_ub1[0 : t_dim * 16], comb_gm.reshape(t_dim * 16)[0 : t_dim * 16])
+                    mem_copy(post_ub[0 : t_dim * R_DIM], post_gm.reshape(t_dim * R_DIM)[0 : t_dim * R_DIM])
+                    vec_pipe_barrier(PIPE.ALL)
+                    with vf(mode="simd"):
+                        fm = reg.full_mask()
+                        vl32 = reg.create_mask("vl32", elem_bits=32)
+                        z0 = reg.vdups(dt.float32(0.0), dtype=dt.float32)
+                        for t in dsl_range(t_dim):
+                            t_r = t * R_DIM * P32_W
+                            r0_0 = reg.vcast(
+                                reg.vload_unpack(res_raw1, t_r + 0 * P32_W + 0, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                dt.float32,
                                 mask=fm,
-                            ),
-                            mask=fm,
-                        )
-                        u1 = reg.vmul(
-                            two,
-                            reg.vmula(
-                                reg.vmula(reg.vmula(reg.vmul(a0_1, p0, mask=fm), a1_1, p1, mask=fm), a2_1, p2, mask=fm),
-                                a3_1,
-                                p3,
+                            )
+                            r0_1 = reg.vcast(
+                                reg.vload_unpack(res_raw1, t_r + 0 * P32_W + 64, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                dt.float32,
                                 mask=fm,
-                            ),
-                            mask=fm,
-                        )
-                        u2 = reg.vselect(
-                            reg.vmul(
-                                two,
-                                reg.vmula(
+                            )
+                            r0_2 = reg.vcast(
+                                reg.vload_unpack(
+                                    res_raw1, t_r + 0 * P32_W + 128, unpack_mode=reg.UnpackMode.B16_TO_B32
+                                ),
+                                dt.float32,
+                                mask=vl32,
+                            )
+                            r1_0 = reg.vcast(
+                                reg.vload_unpack(res_raw1, t_r + 1 * P32_W + 0, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                dt.float32,
+                                mask=fm,
+                            )
+                            r1_1 = reg.vcast(
+                                reg.vload_unpack(res_raw1, t_r + 1 * P32_W + 64, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                dt.float32,
+                                mask=fm,
+                            )
+                            r1_2 = reg.vcast(
+                                reg.vload_unpack(
+                                    res_raw1, t_r + 1 * P32_W + 128, unpack_mode=reg.UnpackMode.B16_TO_B32
+                                ),
+                                dt.float32,
+                                mask=vl32,
+                            )
+                            r2_0 = reg.vcast(
+                                reg.vload_unpack(res_raw1, t_r + 2 * P32_W + 0, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                dt.float32,
+                                mask=fm,
+                            )
+                            r2_1 = reg.vcast(
+                                reg.vload_unpack(res_raw1, t_r + 2 * P32_W + 64, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                dt.float32,
+                                mask=fm,
+                            )
+                            r2_2 = reg.vcast(
+                                reg.vload_unpack(
+                                    res_raw1, t_r + 2 * P32_W + 128, unpack_mode=reg.UnpackMode.B16_TO_B32
+                                ),
+                                dt.float32,
+                                mask=vl32,
+                            )
+                            r3_0 = reg.vcast(
+                                reg.vload_unpack(res_raw1, t_r + 3 * P32_W + 0, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                dt.float32,
+                                mask=fm,
+                            )
+                            r3_1 = reg.vcast(
+                                reg.vload_unpack(res_raw1, t_r + 3 * P32_W + 64, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                dt.float32,
+                                mask=fm,
+                            )
+                            r3_2 = reg.vcast(
+                                reg.vload_unpack(
+                                    res_raw1, t_r + 3 * P32_W + 128, unpack_mode=reg.UnpackMode.B16_TO_B32
+                                ),
+                                dt.float32,
+                                mask=vl32,
+                            )
+                            for r in dsl_range(R_DIM):
+                                c0 = reg.vload_broadcast(comb_ub1, t * 16 + 0 + r)
+                                c1 = reg.vload_broadcast(comb_ub1, t * 16 + 4 + r)
+                                c2 = reg.vload_broadcast(comb_ub1, t * 16 + 8 + r)
+                                c3 = reg.vload_broadcast(comb_ub1, t * 16 + 12 + r)
+                                b0 = reg.vmula(
                                     reg.vmula(
-                                        reg.vmula(reg.vmul(a0_2, p0, mask=vl32), a1_2, p1, mask=vl32),
-                                        a2_2,
-                                        p2,
+                                        reg.vmula(reg.vmul(r0_0, c0, mask=fm), r1_0, c1, mask=fm), r2_0, c2, mask=fm
+                                    ),
+                                    r3_0,
+                                    c3,
+                                    mask=fm,
+                                )
+                                b1 = reg.vmula(
+                                    reg.vmula(
+                                        reg.vmula(reg.vmul(r0_1, c0, mask=fm), r1_1, c1, mask=fm), r2_1, c2, mask=fm
+                                    ),
+                                    r3_1,
+                                    c3,
+                                    mask=fm,
+                                )
+                                b2 = reg.vselect(
+                                    reg.vmula(
+                                        reg.vmula(
+                                            reg.vmula(reg.vmul(r0_2, c0, mask=vl32), r1_2, c1, mask=vl32),
+                                            r2_2,
+                                            c2,
+                                            mask=vl32,
+                                        ),
+                                        r3_2,
+                                        c3,
                                         mask=vl32,
                                     ),
-                                    a3_2,
-                                    p3,
-                                    mask=vl32,
-                                ),
-                                mask=vl32,
-                            ),
-                            z0,
-                            cond_mask=vl32,
+                                    z0,
+                                    cond_mask=vl32,
+                                )
+                                nr_off = (r * t_dim + t) * P32_W_PAD
+                                reg.vstore(nr_f32, nr_off + 0, b0, fm)
+                                reg.vstore(nr_f32, nr_off + 64, b1, fm)
+                                reg.vstore(nr_f32, nr_off + 128, b2, fm)
+                        reg.vmem_bar(mode="vst_vld")
+
+                ll_tok_r = (dt.uint64(0x5A3CE719) << 32) | (epoch & dt.uint64(0xFFFFFFFF))
+                release = DONE_OFFSET + ((slot + 1) & (NUM_SLOTS - 1)) * FLAG_ROW_BYTES
+                previous = dt.uint64(0)
+                if epoch >= dt.uint64(NUM_SLOTS):
+                    previous = epoch - dt.uint64(NUM_SLOTS - 1)
+                if sub == 1:
+                    w_eff = Buffer(MemLoc.UB, dt.float32, make_layout((t_dim * OUT_C * P32_W,)))
+                    pl_aux = Buffer(MemLoc.UB, dt.float32, make_layout((t_dim * P32_W_PAD + t_dim * PART_STRIDE + 16,)))
+                    u_nr_ub = from_tensor(pl_aux, dt.float32, make_layout((t_dim * P32_W_PAD,)), offset=0)
+                    part_pl = from_tensor(
+                        pl_aux, dt.float32, make_layout((t_dim * PART_STRIDE,)), offset=t_dim * P32_W_PAD * 4
+                    )
+                    ss_base_ub = from_tensor(
+                        pl_aux, dt.float32, make_layout((8,)), offset=(t_dim * P32_W_PAD + t_dim * PART_STRIDE) * 4
+                    )
+                    p2_ub = from_tensor(
+                        pl_aux, dt.float32, make_layout((8,)), offset=(t_dim * P32_W_PAD + t_dim * PART_STRIDE + 8) * 4
+                    )
+                    fn_all = from_tensor(fn_raw, dt.float32, make_layout((R_DIM * OUT_C, P32_W)))
+                    for r in range(R_DIM):
+                        src_fn = from_tensor(
+                            fn_gm,
+                            dt.float32,
+                            make_layout((OUT_C, P32_W), stride=(K_MHC, 1)),
+                            offset=(r * H_DIM + c_off) * 4,
                         )
-                        uo = t * P32_W_PAD
-                        reg.vstore(u_nr_ub, uo + 0, u0, fm)
-                        reg.vstore(u_nr_ub, uo + 64, u1, fm)
-                        reg.vstore(u_nr_ub, uo + 128, u2, fm)
-                    reg.vmem_bar(mode="vst_vld")
-                vec_pipe_barrier(PIPE.ALL)
-                with vf(mode="simd"):
-                    fm = reg.full_mask()
-                    vl32 = reg.create_mask("vl32", elem_bits=32)
-                    z0 = reg.vdups(dt.float32(0.0), dtype=dt.float32)
-                    for o in dsl_range(OUT_C):
-                        fo0, fo1, fo2, fo3 = (
-                            (0 * OUT_C + o) * P32_W,
-                            (1 * OUT_C + o) * P32_W,
-                            (2 * OUT_C + o) * P32_W,
-                            (3 * OUT_C + o) * P32_W,
+                        mem_copy(
+                            fn_all[r * OUT_C : (r + 1) * OUT_C, 0:P32_W],
+                            src_fn,
+                            options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
                         )
-                        f0_0, f0_1, f0_2 = (
-                            reg.vload(fn_raw, fo0 + 0),
-                            reg.vload(fn_raw, fo0 + 64),
-                            reg.vselect(reg.vload(fn_raw, fo0 + 128), z0, cond_mask=vl32),
-                        )
-                        f1_0, f1_1, f1_2 = (
-                            reg.vload(fn_raw, fo1 + 0),
-                            reg.vload(fn_raw, fo1 + 64),
-                            reg.vselect(reg.vload(fn_raw, fo1 + 128), z0, cond_mask=vl32),
-                        )
-                        f2_0, f2_1, f2_2 = (
-                            reg.vload(fn_raw, fo2 + 0),
-                            reg.vload(fn_raw, fo2 + 64),
-                            reg.vselect(reg.vload(fn_raw, fo2 + 128), z0, cond_mask=vl32),
-                        )
-                        f3_0, f3_1, f3_2 = (
-                            reg.vload(fn_raw, fo3 + 0),
-                            reg.vload(fn_raw, fo3 + 64),
-                            reg.vselect(reg.vload(fn_raw, fo3 + 128), z0, cond_mask=vl32),
-                        )
+                    with vf(mode="simd"):
+                        fm = reg.full_mask()
+                        vl32 = reg.create_mask("vl32", elem_bits=32)
+                        z0 = reg.vdups(dt.float32(0.0), dtype=dt.float32)
+                        two = reg.vdups(dt.float32(2.0), dtype=dt.float32)
                         for t in dsl_range(t_dim):
+                            p0 = reg.vload_broadcast(post_ub, t * 4 + 0)
+                            p1 = reg.vload_broadcast(post_ub, t * 4 + 1)
+                            p2 = reg.vload_broadcast(post_ub, t * 4 + 2)
+                            p3 = reg.vload_broadcast(post_ub, t * 4 + 3)
+                            p2_s = reg.vmula(
+                                reg.vmula(reg.vmula(reg.vmul(p0, p0, mask=fm), p1, p1, mask=fm), p2, p2, mask=fm),
+                                p3,
+                                p3,
+                                mask=fm,
+                            )
+                            reg.vstore_first(p2_ub, t, p2_s)
                             nr0, nr1, nr2, nr3 = (
                                 (0 * t_dim + t) * P32_W_PAD,
                                 (1 * t_dim + t) * P32_W_PAD,
                                 (2 * t_dim + t) * P32_W_PAD,
                                 (3 * t_dim + t) * P32_W_PAD,
                             )
-                            acc = reg.vmula(
-                                reg.vmula(
-                                    reg.vmul(reg.vload(nr_f32, nr0 + 0), f0_0, mask=fm),
-                                    reg.vload(nr_f32, nr0 + 64),
-                                    f0_1,
-                                    mask=fm,
-                                ),
+                            a0_0, a0_1, a0_2 = (
+                                reg.vload(nr_f32, nr0 + 0),
+                                reg.vload(nr_f32, nr0 + 64),
                                 reg.vload(nr_f32, nr0 + 128),
-                                f0_2,
-                                mask=fm,
                             )
-                            acc = reg.vmula(
-                                reg.vmula(
-                                    reg.vmula(acc, reg.vload(nr_f32, nr1 + 0), f1_0, mask=fm),
-                                    reg.vload(nr_f32, nr1 + 64),
-                                    f1_1,
-                                    mask=fm,
-                                ),
+                            a1_0, a1_1, a1_2 = (
+                                reg.vload(nr_f32, nr1 + 0),
+                                reg.vload(nr_f32, nr1 + 64),
                                 reg.vload(nr_f32, nr1 + 128),
-                                f1_2,
-                                mask=fm,
                             )
-                            acc = reg.vmula(
-                                reg.vmula(
-                                    reg.vmula(acc, reg.vload(nr_f32, nr2 + 0), f2_0, mask=fm),
-                                    reg.vload(nr_f32, nr2 + 64),
-                                    f2_1,
-                                    mask=fm,
-                                ),
+                            a2_0, a2_1, a2_2 = (
+                                reg.vload(nr_f32, nr2 + 0),
+                                reg.vload(nr_f32, nr2 + 64),
                                 reg.vload(nr_f32, nr2 + 128),
-                                f2_2,
-                                mask=fm,
                             )
-                            acc = reg.vmula(
-                                reg.vmula(
-                                    reg.vmula(acc, reg.vload(nr_f32, nr3 + 0), f3_0, mask=fm),
-                                    reg.vload(nr_f32, nr3 + 64),
-                                    f3_1,
-                                    mask=fm,
-                                ),
+                            a3_0, a3_1, a3_2 = (
+                                reg.vload(nr_f32, nr3 + 0),
+                                reg.vload(nr_f32, nr3 + 64),
                                 reg.vload(nr_f32, nr3 + 128),
-                                f3_2,
+                            )
+                            ss_b = reg.vmula(
+                                reg.vmula(reg.vmul(a0_0, a0_0, mask=fm), a0_1, a0_1, mask=fm), a0_2, a0_2, mask=fm
+                            )
+                            ss_b = reg.vmula(
+                                reg.vmula(reg.vmula(ss_b, a1_0, a1_0, mask=fm), a1_1, a1_1, mask=fm),
+                                a1_2,
+                                a1_2,
                                 mask=fm,
                             )
-                            reg.vstore_first(part_pl, t * PART_STRIDE + o, reg.vreduce_sum(acc, mask=fm))
-                            p0 = reg.vload_broadcast(post_ub, t * 4 + 0)
-                            p1 = reg.vload_broadcast(post_ub, t * 4 + 1)
-                            p2 = reg.vload_broadcast(post_ub, t * 4 + 2)
-                            p3 = reg.vload_broadcast(post_ub, t * 4 + 3)
-                            w0 = reg.vmula(
-                                reg.vmula(reg.vmula(reg.vmul(f0_0, p0, mask=fm), f1_0, p1, mask=fm), f2_0, p2, mask=fm),
-                                f3_0,
-                                p3,
+                            ss_b = reg.vmula(
+                                reg.vmula(reg.vmula(ss_b, a2_0, a2_0, mask=fm), a2_1, a2_1, mask=fm),
+                                a2_2,
+                                a2_2,
                                 mask=fm,
                             )
-                            w1 = reg.vmula(
-                                reg.vmula(reg.vmula(reg.vmul(f0_1, p0, mask=fm), f1_1, p1, mask=fm), f2_1, p2, mask=fm),
-                                f3_1,
-                                p3,
+                            ss_b = reg.vmula(
+                                reg.vmula(reg.vmula(ss_b, a3_0, a3_0, mask=fm), a3_1, a3_1, mask=fm),
+                                a3_2,
+                                a3_2,
                                 mask=fm,
                             )
-                            w2 = reg.vselect(
+                            reg.vstore_first(ss_base_ub, t, reg.vreduce_sum(ss_b, mask=fm))
+                            u0 = reg.vmul(
+                                two,
                                 reg.vmula(
                                     reg.vmula(
-                                        reg.vmula(reg.vmul(f0_2, p0, mask=vl32), f1_2, p1, mask=vl32),
-                                        f2_2,
-                                        p2,
+                                        reg.vmula(reg.vmul(a0_0, p0, mask=fm), a1_0, p1, mask=fm), a2_0, p2, mask=fm
+                                    ),
+                                    a3_0,
+                                    p3,
+                                    mask=fm,
+                                ),
+                                mask=fm,
+                            )
+                            u1 = reg.vmul(
+                                two,
+                                reg.vmula(
+                                    reg.vmula(
+                                        reg.vmula(reg.vmul(a0_1, p0, mask=fm), a1_1, p1, mask=fm), a2_1, p2, mask=fm
+                                    ),
+                                    a3_1,
+                                    p3,
+                                    mask=fm,
+                                ),
+                                mask=fm,
+                            )
+                            u2 = reg.vselect(
+                                reg.vmul(
+                                    two,
+                                    reg.vmula(
+                                        reg.vmula(
+                                            reg.vmula(reg.vmul(a0_2, p0, mask=vl32), a1_2, p1, mask=vl32),
+                                            a2_2,
+                                            p2,
+                                            mask=vl32,
+                                        ),
+                                        a3_2,
+                                        p3,
                                         mask=vl32,
                                     ),
-                                    f3_2,
-                                    p3,
                                     mask=vl32,
                                 ),
                                 z0,
                                 cond_mask=vl32,
                             )
-                            we_off = (t * OUT_C + o) * P32_W
-                            reg.vstore(w_eff, we_off + 0, w0, fm)
-                            reg.vstore(w_eff, we_off + 64, w1, fm)
-                            reg.vstore(w_eff, we_off + 128, w2, vl32)
-                    reg.vmem_bar(mode="vst_vld")
-                _ = ep_ub.next_read()
-                for peer_i in range_constexpr(WORLD_SIZE):
-                    loc_off = DATA_OFFSET + slot * SLOT_BYTES + peer_i * region_bytes + slice_off
-                    ap = from_tensor(window, dt.uint64, make_layout((1,)), offset=loc_off + p32_bytes).ptr(0)
-                    rdy = dt.int32(0)
-                    while rdy == 0:
-                        if scalar.load_bypass(ap) == ll_tok_r:
-                            rdy = dt.int32(1)
-                        else:
-                            until = get_system_cycle() + POLL_PAUSE_CYCLES
-                            while get_system_cycle() < until:
-                                pass
-                    scalar.data_barrier()
-                    vec_sync_notify(PIPE.S, PIPE.MTE2, 1)
-                    vec_sync_wait(PIPE.S, PIPE.MTE2, 1)
-                    mem_copy(
-                        from_tensor(rows, dt.bfloat16, make_layout((p32_elems,)), offset=peer_i * p32_bytes),
-                        from_tensor(window, dt.bfloat16, make_layout((p32_elems,)), offset=loc_off),
-                        options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
-                    )
-                vec_pipe_barrier(PIPE.ALL)
-                with vf(mode="simd"):
-                    fm = reg.full_mask()
-                    vl32 = reg.create_mask("vl32", elem_bits=32)
-                    z0 = reg.vdups(dt.float32(0.0), dtype=dt.float32)
-                    for t in dsl_range(t_dim):
-                        t_x = t * P32_W
-                        x0 = reg.vcast(
-                            reg.vload_unpack(rows, t_x + 0, unpack_mode=reg.UnpackMode.B16_TO_B32), dt.float32, mask=fm
-                        )
-                        x1 = reg.vcast(
-                            reg.vload_unpack(rows, t_x + 64, unpack_mode=reg.UnpackMode.B16_TO_B32), dt.float32, mask=fm
-                        )
-                        x2 = reg.vcast(
-                            reg.vload_unpack(rows, t_x + 128, unpack_mode=reg.UnpackMode.B16_TO_B32),
-                            dt.float32,
-                            mask=vl32,
-                        )
-                        for peer in range_constexpr(1, WORLD_SIZE):
-                            p_off = peer * p32_elems + t_x
-                            x0 = reg.vadd(
-                                x0,
-                                reg.vcast(
-                                    reg.vload_unpack(rows, p_off + 0, unpack_mode=reg.UnpackMode.B16_TO_B32),
-                                    dt.float32,
-                                    mask=fm,
-                                ),
-                                mask=fm,
-                            )
-                            x1 = reg.vadd(
-                                x1,
-                                reg.vcast(
-                                    reg.vload_unpack(rows, p_off + 64, unpack_mode=reg.UnpackMode.B16_TO_B32),
-                                    dt.float32,
-                                    mask=fm,
-                                ),
-                                mask=fm,
-                            )
-                            x2 = reg.vadd(
-                                x2,
-                                reg.vcast(
-                                    reg.vload_unpack(rows, p_off + 128, unpack_mode=reg.UnpackMode.B16_TO_B32),
-                                    dt.float32,
-                                    mask=vl32,
-                                ),
-                                mask=vl32,
-                            )
-                        x0 = reg.vcast(
-                            reg.vcast(x0, dt.bfloat16, mask=fm, rounding=RoundingMode.RN), dt.float32, mask=fm
-                        )
-                        x1 = reg.vcast(
-                            reg.vcast(x1, dt.bfloat16, mask=fm, rounding=RoundingMode.RN), dt.float32, mask=fm
-                        )
-                        x2 = reg.vselect(
-                            reg.vcast(
-                                reg.vcast(x2, dt.bfloat16, mask=vl32, rounding=RoundingMode.RN), dt.float32, mask=vl32
-                            ),
-                            z0,
-                            cond_mask=vl32,
-                        )
-                        uo = t * P32_W_PAD
-                        xu = reg.vmula(
-                            reg.vmula(
-                                reg.vmul(x0, reg.vload(u_nr_ub, uo + 0), mask=fm),
-                                x1,
-                                reg.vload(u_nr_ub, uo + 64),
-                                mask=fm,
-                            ),
-                            x2,
-                            reg.vload(u_nr_ub, uo + 128),
-                            mask=fm,
-                        )
-                        xx = reg.vmula(reg.vmula(reg.vmul(x0, x0, mask=fm), x1, x1, mask=fm), x2, x2, mask=fm)
-                        ss_tot = reg.vadd(
-                            reg.vload_broadcast(ss_base_ub, t),
-                            reg.vmula(
-                                reg.vreduce_sum(xu, mask=fm),
-                                reg.vreduce_sum(xx, mask=fm),
-                                reg.vload_broadcast(p2_ub, t),
-                                mask=fm,
-                            ),
-                            mask=fm,
-                        )
-                        reg.vstore_first(part_pl, t * PART_STRIDE + OUT_C, ss_tot)
+                            uo = t * P32_W_PAD
+                            reg.vstore(u_nr_ub, uo + 0, u0, fm)
+                            reg.vstore(u_nr_ub, uo + 64, u1, fm)
+                            reg.vstore(u_nr_ub, uo + 128, u2, fm)
+                        reg.vmem_bar(mode="vst_vld")
+                    vec_pipe_barrier(PIPE.ALL)
+                    with vf(mode="simd"):
+                        fm = reg.full_mask()
+                        vl32 = reg.create_mask("vl32", elem_bits=32)
+                        z0 = reg.vdups(dt.float32(0.0), dtype=dt.float32)
                         for o in dsl_range(OUT_C):
-                            we_off = (t * OUT_C + o) * P32_W
-                            d = reg.vmula(
-                                reg.vmula(
-                                    reg.vmul(x0, reg.vload(w_eff, we_off + 0), mask=fm),
+                            fo0, fo1, fo2, fo3 = (
+                                (0 * OUT_C + o) * P32_W,
+                                (1 * OUT_C + o) * P32_W,
+                                (2 * OUT_C + o) * P32_W,
+                                (3 * OUT_C + o) * P32_W,
+                            )
+                            f0_0, f0_1, f0_2 = (
+                                reg.vload(fn_raw, fo0 + 0),
+                                reg.vload(fn_raw, fo0 + 64),
+                                reg.vselect(reg.vload(fn_raw, fo0 + 128), z0, cond_mask=vl32),
+                            )
+                            f1_0, f1_1, f1_2 = (
+                                reg.vload(fn_raw, fo1 + 0),
+                                reg.vload(fn_raw, fo1 + 64),
+                                reg.vselect(reg.vload(fn_raw, fo1 + 128), z0, cond_mask=vl32),
+                            )
+                            f2_0, f2_1, f2_2 = (
+                                reg.vload(fn_raw, fo2 + 0),
+                                reg.vload(fn_raw, fo2 + 64),
+                                reg.vselect(reg.vload(fn_raw, fo2 + 128), z0, cond_mask=vl32),
+                            )
+                            f3_0, f3_1, f3_2 = (
+                                reg.vload(fn_raw, fo3 + 0),
+                                reg.vload(fn_raw, fo3 + 64),
+                                reg.vselect(reg.vload(fn_raw, fo3 + 128), z0, cond_mask=vl32),
+                            )
+                            for t in dsl_range(t_dim):
+                                nr0, nr1, nr2, nr3 = (
+                                    (0 * t_dim + t) * P32_W_PAD,
+                                    (1 * t_dim + t) * P32_W_PAD,
+                                    (2 * t_dim + t) * P32_W_PAD,
+                                    (3 * t_dim + t) * P32_W_PAD,
+                                )
+                                acc = reg.vmula(
+                                    reg.vmula(
+                                        reg.vmul(reg.vload(nr_f32, nr0 + 0), f0_0, mask=fm),
+                                        reg.vload(nr_f32, nr0 + 64),
+                                        f0_1,
+                                        mask=fm,
+                                    ),
+                                    reg.vload(nr_f32, nr0 + 128),
+                                    f0_2,
+                                    mask=fm,
+                                )
+                                acc = reg.vmula(
+                                    reg.vmula(
+                                        reg.vmula(acc, reg.vload(nr_f32, nr1 + 0), f1_0, mask=fm),
+                                        reg.vload(nr_f32, nr1 + 64),
+                                        f1_1,
+                                        mask=fm,
+                                    ),
+                                    reg.vload(nr_f32, nr1 + 128),
+                                    f1_2,
+                                    mask=fm,
+                                )
+                                acc = reg.vmula(
+                                    reg.vmula(
+                                        reg.vmula(acc, reg.vload(nr_f32, nr2 + 0), f2_0, mask=fm),
+                                        reg.vload(nr_f32, nr2 + 64),
+                                        f2_1,
+                                        mask=fm,
+                                    ),
+                                    reg.vload(nr_f32, nr2 + 128),
+                                    f2_2,
+                                    mask=fm,
+                                )
+                                acc = reg.vmula(
+                                    reg.vmula(
+                                        reg.vmula(acc, reg.vload(nr_f32, nr3 + 0), f3_0, mask=fm),
+                                        reg.vload(nr_f32, nr3 + 64),
+                                        f3_1,
+                                        mask=fm,
+                                    ),
+                                    reg.vload(nr_f32, nr3 + 128),
+                                    f3_2,
+                                    mask=fm,
+                                )
+                                reg.vstore_first(part_pl, t * PART_STRIDE + o, reg.vreduce_sum(acc, mask=fm))
+                                p0 = reg.vload_broadcast(post_ub, t * 4 + 0)
+                                p1 = reg.vload_broadcast(post_ub, t * 4 + 1)
+                                p2 = reg.vload_broadcast(post_ub, t * 4 + 2)
+                                p3 = reg.vload_broadcast(post_ub, t * 4 + 3)
+                                w0 = reg.vmula(
+                                    reg.vmula(
+                                        reg.vmula(reg.vmul(f0_0, p0, mask=fm), f1_0, p1, mask=fm), f2_0, p2, mask=fm
+                                    ),
+                                    f3_0,
+                                    p3,
+                                    mask=fm,
+                                )
+                                w1 = reg.vmula(
+                                    reg.vmula(
+                                        reg.vmula(reg.vmul(f0_1, p0, mask=fm), f1_1, p1, mask=fm), f2_1, p2, mask=fm
+                                    ),
+                                    f3_1,
+                                    p3,
+                                    mask=fm,
+                                )
+                                w2 = reg.vselect(
+                                    reg.vmula(
+                                        reg.vmula(
+                                            reg.vmula(reg.vmul(f0_2, p0, mask=vl32), f1_2, p1, mask=vl32),
+                                            f2_2,
+                                            p2,
+                                            mask=vl32,
+                                        ),
+                                        f3_2,
+                                        p3,
+                                        mask=vl32,
+                                    ),
+                                    z0,
+                                    cond_mask=vl32,
+                                )
+                                we_off = (t * OUT_C + o) * P32_W
+                                reg.vstore(w_eff, we_off + 0, w0, fm)
+                                reg.vstore(w_eff, we_off + 64, w1, fm)
+                                reg.vstore(w_eff, we_off + 128, w2, vl32)
+                        reg.vmem_bar(mode="vst_vld")
+                    _ = ep_ub.next_read()
+                    for peer_i in range_constexpr(WORLD_SIZE):
+                        loc_off = DATA_OFFSET + slot * SLOT_BYTES + peer_i * region_bytes + slice_off
+                        ap = from_tensor(window, dt.uint64, make_layout((1,)), offset=loc_off + p32_bytes).ptr(0)
+                        rdy = dt.int32(0)
+                        while rdy == 0:
+                            if scalar.load_bypass(ap) == ll_tok_r:
+                                rdy = dt.int32(1)
+                            else:
+                                until = get_system_cycle() + POLL_PAUSE_CYCLES
+                                while get_system_cycle() < until:
+                                    pass
+                        scalar.data_barrier()
+                        vec_sync_notify(PIPE.S, PIPE.MTE2, 1)
+                        vec_sync_wait(PIPE.S, PIPE.MTE2, 1)
+                        mem_copy(
+                            from_tensor(rows, dt.bfloat16, make_layout((p32_elems,)), offset=peer_i * p32_bytes),
+                            from_tensor(window, dt.bfloat16, make_layout((p32_elems,)), offset=loc_off),
+                            options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
+                        )
+                    vec_pipe_barrier(PIPE.ALL)
+                    with vf(mode="simd"):
+                        fm = reg.full_mask()
+                        vl32 = reg.create_mask("vl32", elem_bits=32)
+                        z0 = reg.vdups(dt.float32(0.0), dtype=dt.float32)
+                        for t in dsl_range(t_dim):
+                            t_x = t * P32_W
+                            x0 = reg.vcast(
+                                reg.vload_unpack(rows, t_x + 0, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                dt.float32,
+                                mask=fm,
+                            )
+                            x1 = reg.vcast(
+                                reg.vload_unpack(rows, t_x + 64, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                dt.float32,
+                                mask=fm,
+                            )
+                            x2 = reg.vcast(
+                                reg.vload_unpack(rows, t_x + 128, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                dt.float32,
+                                mask=vl32,
+                            )
+                            for peer in range_constexpr(1, WORLD_SIZE):
+                                p_off = peer * p32_elems + t_x
+                                x0 = reg.vadd(
+                                    x0,
+                                    reg.vcast(
+                                        reg.vload_unpack(rows, p_off + 0, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                        dt.float32,
+                                        mask=fm,
+                                    ),
+                                    mask=fm,
+                                )
+                                x1 = reg.vadd(
                                     x1,
-                                    reg.vload(w_eff, we_off + 64),
+                                    reg.vcast(
+                                        reg.vload_unpack(rows, p_off + 64, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                        dt.float32,
+                                        mask=fm,
+                                    ),
                                     mask=fm,
-                                ),
-                                x2,
-                                reg.vselect(reg.vload(w_eff, we_off + 128), z0, cond_mask=vl32),
-                                mask=fm,
+                                )
+                                x2 = reg.vadd(
+                                    x2,
+                                    reg.vcast(
+                                        reg.vload_unpack(rows, p_off + 128, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                        dt.float32,
+                                        mask=vl32,
+                                    ),
+                                    mask=vl32,
+                                )
+                            x0 = reg.vcast(
+                                reg.vcast(x0, dt.bfloat16, mask=fm, rounding=RoundingMode.RN), dt.float32, mask=fm
                             )
-                            reg.vstore_first(
-                                part_pl,
-                                t * PART_STRIDE + o,
-                                reg.vadd(
-                                    reg.vload_broadcast(part_pl, t * PART_STRIDE + o),
-                                    reg.vreduce_sum(d, mask=fm),
-                                    mask=fm,
-                                ),
+                            x1 = reg.vcast(
+                                reg.vcast(x1, dt.bfloat16, mask=fm, rounding=RoundingMode.RN), dt.float32, mask=fm
                             )
-                    reg.vmem_bar(mode="vst_vld")
-                dst_hc_all = from_tensor(
-                    mhc_scratch_gm,
-                    dt.float32,
-                    make_layout((t_dim, PART_STRIDE), stride=(NUM_CORES * PART_STRIDE, 1)),
-                    offset=(core * PART_STRIDE) * 4,
-                )
-                mem_copy(dst_hc_all, from_tensor(part_pl, dt.float32, make_layout((t_dim, PART_STRIDE))))
-                vec_pipe_barrier(PIPE.MTE3)
-            else:
-                for step in range_constexpr(1, WORLD_SIZE):
-                    peer = rank ^ step
-                    loc_off = DATA_OFFSET + slot * SLOT_BYTES + peer * region_bytes + slice_off
-                    ap = from_tensor(window, dt.uint64, make_layout((1,)), offset=loc_off + p32_bytes).ptr(0)
-                    rdy = dt.int32(0)
-                    while rdy == 0:
-                        if scalar.load_bypass(ap) == ll_tok_r:
-                            rdy = dt.int32(1)
-                        else:
-                            until = get_system_cycle() + POLL_PAUSE_CYCLES
-                            while get_system_cycle() < until:
-                                pass
-                    scalar.data_barrier()
-                    vec_sync_notify(PIPE.S, PIPE.MTE2, 1)
-                    vec_sync_wait(PIPE.S, PIPE.MTE2, 1)
-                    mem_copy(
-                        from_tensor(rows, dt.bfloat16, make_layout((p32_elems,)), offset=peer * p32_bytes),
-                        from_tensor(window, dt.bfloat16, make_layout((p32_elems,)), offset=loc_off),
-                        options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
-                    )
-                if core < WORLD_SIZE - 1:
-                    peer_r = rank ^ (core + 1)
-                    rel_p = from_tensor(
-                        window, dt.uint64, make_layout((1,)), offset=release + peer_r * CACHE_LINE_BYTES
-                    ).ptr(0)
-                    rdy = dt.int32(0)
-                    while rdy == 0:
-                        if scalar.load_bypass(rel_p) >= previous:
-                            rdy = dt.int32(1)
-                        else:
-                            until = get_system_cycle() + POLL_PAUSE_CYCLES
-                            while get_system_cycle() < until:
-                                pass
-                scalar.data_barrier()
-                vec_sync_notify(PIPE.S, PIPE.MTE2, 1)
-                vec_sync_wait(PIPE.S, PIPE.MTE2, 1)
-                vec_pipe_barrier(PIPE.ALL)
-                nr_bf_raw = Buffer(MemLoc.UB, dt.bfloat16, make_layout((t_dim * R_DIM * P32_W + 64,)))
-                if dsl.const_expr(n1_full):
-                    rms_out_ub = from_tensor(w4a_cold_ub, dt.float32, make_layout((8,)), offset=1408)
-                else:
-                    rms_out_ub = Buffer(MemLoc.UB, dt.float32, make_layout((8,)))
-                with vf(mode="simd"):
-                    fm = reg.full_mask()
-                    vl32 = reg.create_mask("vl32", elem_bits=32)
-                    z0 = reg.vdups(dt.float32(0.0), dtype=dt.float32)
-                    reg.vstore(rms_out_ub, 0, z0, reg.create_mask("vl8", elem_bits=32))
-                    for t in dsl_range(t_dim):
-                        t_x = t * P32_W
-                        t_r = t * R_DIM * P32_W
-                        x0 = reg.vcast(
-                            reg.vload_unpack(rows, t_x + 0, unpack_mode=reg.UnpackMode.B16_TO_B32), dt.float32, mask=fm
-                        )
-                        x1 = reg.vcast(
-                            reg.vload_unpack(rows, t_x + 64, unpack_mode=reg.UnpackMode.B16_TO_B32), dt.float32, mask=fm
-                        )
-                        x2 = reg.vcast(
-                            reg.vload_unpack(rows, t_x + 128, unpack_mode=reg.UnpackMode.B16_TO_B32),
-                            dt.float32,
-                            mask=vl32,
-                        )
-                        for peer in range_constexpr(1, WORLD_SIZE):
-                            p_off = peer * p32_elems + t_x
-                            x0 = reg.vadd(
-                                x0,
+                            x2 = reg.vselect(
                                 reg.vcast(
-                                    reg.vload_unpack(rows, p_off + 0, unpack_mode=reg.UnpackMode.B16_TO_B32),
-                                    dt.float32,
-                                    mask=fm,
-                                ),
-                                mask=fm,
-                            )
-                            x1 = reg.vadd(
-                                x1,
-                                reg.vcast(
-                                    reg.vload_unpack(rows, p_off + 64, unpack_mode=reg.UnpackMode.B16_TO_B32),
-                                    dt.float32,
-                                    mask=fm,
-                                ),
-                                mask=fm,
-                            )
-                            x2 = reg.vadd(
-                                x2,
-                                reg.vcast(
-                                    reg.vload_unpack(rows, p_off + 128, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                    reg.vcast(x2, dt.bfloat16, mask=vl32, rounding=RoundingMode.RN),
                                     dt.float32,
                                     mask=vl32,
                                 ),
-                                mask=vl32,
+                                z0,
+                                cond_mask=vl32,
                             )
-                        x0 = reg.vcast(
-                            reg.vcast(x0, dt.bfloat16, mask=fm, rounding=RoundingMode.RN), dt.float32, mask=fm
-                        )
-                        x1 = reg.vcast(
-                            reg.vcast(x1, dt.bfloat16, mask=fm, rounding=RoundingMode.RN), dt.float32, mask=fm
-                        )
-                        x2 = reg.vcast(
-                            reg.vcast(x2, dt.bfloat16, mask=vl32, rounding=RoundingMode.RN), dt.float32, mask=vl32
-                        )
-                        h0, h1, h2 = z0, z0, z0
-                        for r in dsl_range(R_DIM):
-                            nr_off = (r * t_dim + t) * P32_W_PAD
-                            po = reg.vload_broadcast(post_ub, t * 4 + r)
-                            pr = reg.vload_broadcast(pre_ub, t * 4 + r)
-                            y0 = reg.vmula(reg.vload(nr_f32, nr_off + 0), x0, po, mask=fm)
-                            y1 = reg.vmula(reg.vload(nr_f32, nr_off + 64), x1, po, mask=fm)
-                            y2 = reg.vselect(
-                                reg.vmula(reg.vload(nr_f32, nr_off + 128), x2, po, mask=vl32), z0, cond_mask=vl32
+                            uo = t * P32_W_PAD
+                            xu = reg.vmula(
+                                reg.vmula(
+                                    reg.vmul(x0, reg.vload(u_nr_ub, uo + 0), mask=fm),
+                                    x1,
+                                    reg.vload(u_nr_ub, uo + 64),
+                                    mask=fm,
+                                ),
+                                x2,
+                                reg.vload(u_nr_ub, uo + 128),
+                                mask=fm,
                             )
-                            reg.vstore_pack(
-                                nr_bf_raw,
-                                t_r + r * P32_W + 0,
-                                reg.vcast(y0, dt.bfloat16, mask=fm, rounding=RoundingMode.RN),
-                                fm,
-                                pack_mode=reg.PackMode.B32_TO_B16,
+                            xx = reg.vmula(reg.vmula(reg.vmul(x0, x0, mask=fm), x1, x1, mask=fm), x2, x2, mask=fm)
+                            ss_tot = reg.vadd(
+                                reg.vload_broadcast(ss_base_ub, t),
+                                reg.vmula(
+                                    reg.vreduce_sum(xu, mask=fm),
+                                    reg.vreduce_sum(xx, mask=fm),
+                                    reg.vload_broadcast(p2_ub, t),
+                                    mask=fm,
+                                ),
+                                mask=fm,
                             )
-                            reg.vstore_pack(
-                                nr_bf_raw,
-                                t_r + r * P32_W + 64,
-                                reg.vcast(y1, dt.bfloat16, mask=fm, rounding=RoundingMode.RN),
-                                fm,
-                                pack_mode=reg.PackMode.B32_TO_B16,
-                            )
-                            reg.vstore_pack(
-                                nr_bf_raw,
-                                t_r + r * P32_W + 128,
-                                reg.vcast(y2, dt.bfloat16, mask=vl32, rounding=RoundingMode.RN),
-                                vl32,
-                                pack_mode=reg.PackMode.B32_TO_B16,
-                            )
-                            h0 = reg.vmula(h0, y0, pr, mask=fm)
-                            h1 = reg.vmula(h1, y1, pr, mask=fm)
-                            h2 = reg.vmula(h2, y2, pr, mask=vl32)
-                        h2 = reg.vselect(h2, z0, cond_mask=vl32)
-                        reg.vstore(h_in_raw, t_x + 0, h0, fm)
-                        reg.vstore(h_in_raw, t_x + 64, h1, fm)
-                        reg.vstore(h_in_raw, t_x + 128, h2, vl32)
-                        h_sq = reg.vmula(reg.vmula(reg.vmul(h0, h0, mask=fm), h1, h1, mask=fm), h2, h2, mask=fm)
-                        reg.vstore_first(rms_out_ub, t, reg.vreduce_sum(h_sq, mask=fm))
-                    reg.vmem_bar(mode="vst_vld")
-                mem_copy(
-                    new_res_gm.reshape(t_dim * R_DIM, H_DIM)[0 : t_dim * R_DIM, c_off : c_off + P32_W],
-                    from_tensor(nr_bf_raw, dt.bfloat16, make_layout((t_dim * R_DIM, P32_W))),
-                )
-                mem_copy(
-                    from_tensor(mhc_scratch_gm, dt.float32, make_layout((8,)), offset=(rms_off_floats + core * 8) * 4),
-                    rms_out_ub,
-                )
-                if dsl.const_expr(use_p2_quant_path):
-                    dst_hin = from_tensor(
+                            reg.vstore_first(part_pl, t * PART_STRIDE + OUT_C, ss_tot)
+                            for o in dsl_range(OUT_C):
+                                we_off = (t * OUT_C + o) * P32_W
+                                d = reg.vmula(
+                                    reg.vmula(
+                                        reg.vmul(x0, reg.vload(w_eff, we_off + 0), mask=fm),
+                                        x1,
+                                        reg.vload(w_eff, we_off + 64),
+                                        mask=fm,
+                                    ),
+                                    x2,
+                                    reg.vselect(reg.vload(w_eff, we_off + 128), z0, cond_mask=vl32),
+                                    mask=fm,
+                                )
+                                reg.vstore_first(
+                                    part_pl,
+                                    t * PART_STRIDE + o,
+                                    reg.vadd(
+                                        reg.vload_broadcast(part_pl, t * PART_STRIDE + o),
+                                        reg.vreduce_sum(d, mask=fm),
+                                        mask=fm,
+                                    ),
+                                )
+                        reg.vmem_bar(mode="vst_vld")
+                    dst_hc_all = from_tensor(
                         mhc_scratch_gm,
                         dt.float32,
-                        make_layout((t_dim, P32_W), stride=(H_DIM, 1)),
-                        offset=(hin_off_floats + c_off) * 4,
+                        make_layout((t_dim, PART_STRIDE), stride=(TRACK_OWNERS * PART_STRIDE, 1)),
+                        offset=(owner * PART_STRIDE) * 4,
                     )
-                    mem_copy(dst_hin, from_tensor(h_in_raw, dt.float32, make_layout((t_dim, P32_W))))
-                vec_pipe_barrier(PIPE.MTE3)
+                    mem_copy(dst_hc_all, from_tensor(part_pl, dt.float32, make_layout((t_dim, PART_STRIDE))))
+                    vec_pipe_barrier(PIPE.MTE3)
+                else:
+                    for step in range_constexpr(1, WORLD_SIZE):
+                        peer = rank ^ step
+                        loc_off = DATA_OFFSET + slot * SLOT_BYTES + peer * region_bytes + slice_off
+                        ap = from_tensor(window, dt.uint64, make_layout((1,)), offset=loc_off + p32_bytes).ptr(0)
+                        rdy = dt.int32(0)
+                        while rdy == 0:
+                            if scalar.load_bypass(ap) == ll_tok_r:
+                                rdy = dt.int32(1)
+                            else:
+                                until = get_system_cycle() + POLL_PAUSE_CYCLES
+                                while get_system_cycle() < until:
+                                    pass
+                        scalar.data_barrier()
+                        vec_sync_notify(PIPE.S, PIPE.MTE2, 1)
+                        vec_sync_wait(PIPE.S, PIPE.MTE2, 1)
+                        mem_copy(
+                            from_tensor(rows, dt.bfloat16, make_layout((p32_elems,)), offset=peer * p32_bytes),
+                            from_tensor(window, dt.bfloat16, make_layout((p32_elems,)), offset=loc_off),
+                            options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
+                        )
+                    if owner < WORLD_SIZE - 1:
+                        peer_r = rank ^ (owner + 1)
+                        rel_p = from_tensor(
+                            window, dt.uint64, make_layout((1,)), offset=release + peer_r * CACHE_LINE_BYTES
+                        ).ptr(0)
+                        rdy = dt.int32(0)
+                        while rdy == 0:
+                            if scalar.load_bypass(rel_p) >= previous:
+                                rdy = dt.int32(1)
+                            else:
+                                until = get_system_cycle() + POLL_PAUSE_CYCLES
+                                while get_system_cycle() < until:
+                                    pass
+                    scalar.data_barrier()
+                    vec_sync_notify(PIPE.S, PIPE.MTE2, 1)
+                    vec_sync_wait(PIPE.S, PIPE.MTE2, 1)
+                    vec_pipe_barrier(PIPE.ALL)
+                    nr_bf_raw = Buffer(MemLoc.UB, dt.bfloat16, make_layout((t_dim * R_DIM * P32_W + 64,)))
+                    if dsl.const_expr(n1_full):
+                        rms_out_ub = from_tensor(w4a_cold_ub, dt.float32, make_layout((8,)), offset=1408)
+                    else:
+                        rms_out_ub = Buffer(MemLoc.UB, dt.float32, make_layout((8,)))
+                    with vf(mode="simd"):
+                        fm = reg.full_mask()
+                        vl32 = reg.create_mask("vl32", elem_bits=32)
+                        z0 = reg.vdups(dt.float32(0.0), dtype=dt.float32)
+                        reg.vstore(rms_out_ub, 0, z0, reg.create_mask("vl8", elem_bits=32))
+                        for t in dsl_range(t_dim):
+                            t_x = t * P32_W
+                            t_r = t * R_DIM * P32_W
+                            x0 = reg.vcast(
+                                reg.vload_unpack(rows, t_x + 0, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                dt.float32,
+                                mask=fm,
+                            )
+                            x1 = reg.vcast(
+                                reg.vload_unpack(rows, t_x + 64, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                dt.float32,
+                                mask=fm,
+                            )
+                            x2 = reg.vcast(
+                                reg.vload_unpack(rows, t_x + 128, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                dt.float32,
+                                mask=vl32,
+                            )
+                            for peer in range_constexpr(1, WORLD_SIZE):
+                                p_off = peer * p32_elems + t_x
+                                x0 = reg.vadd(
+                                    x0,
+                                    reg.vcast(
+                                        reg.vload_unpack(rows, p_off + 0, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                        dt.float32,
+                                        mask=fm,
+                                    ),
+                                    mask=fm,
+                                )
+                                x1 = reg.vadd(
+                                    x1,
+                                    reg.vcast(
+                                        reg.vload_unpack(rows, p_off + 64, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                        dt.float32,
+                                        mask=fm,
+                                    ),
+                                    mask=fm,
+                                )
+                                x2 = reg.vadd(
+                                    x2,
+                                    reg.vcast(
+                                        reg.vload_unpack(rows, p_off + 128, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                        dt.float32,
+                                        mask=vl32,
+                                    ),
+                                    mask=vl32,
+                                )
+                            x0 = reg.vcast(
+                                reg.vcast(x0, dt.bfloat16, mask=fm, rounding=RoundingMode.RN), dt.float32, mask=fm
+                            )
+                            x1 = reg.vcast(
+                                reg.vcast(x1, dt.bfloat16, mask=fm, rounding=RoundingMode.RN), dt.float32, mask=fm
+                            )
+                            x2 = reg.vcast(
+                                reg.vcast(x2, dt.bfloat16, mask=vl32, rounding=RoundingMode.RN), dt.float32, mask=vl32
+                            )
+                            h0, h1, h2 = z0, z0, z0
+                            for r in dsl_range(R_DIM):
+                                nr_off = (r * t_dim + t) * P32_W_PAD
+                                po = reg.vload_broadcast(post_ub, t * 4 + r)
+                                pr = reg.vload_broadcast(pre_ub, t * 4 + r)
+                                y0 = reg.vmula(reg.vload(nr_f32, nr_off + 0), x0, po, mask=fm)
+                                y1 = reg.vmula(reg.vload(nr_f32, nr_off + 64), x1, po, mask=fm)
+                                y2 = reg.vselect(
+                                    reg.vmula(reg.vload(nr_f32, nr_off + 128), x2, po, mask=vl32), z0, cond_mask=vl32
+                                )
+                                reg.vstore_pack(
+                                    nr_bf_raw,
+                                    t_r + r * P32_W + 0,
+                                    reg.vcast(y0, dt.bfloat16, mask=fm, rounding=RoundingMode.RN),
+                                    fm,
+                                    pack_mode=reg.PackMode.B32_TO_B16,
+                                )
+                                reg.vstore_pack(
+                                    nr_bf_raw,
+                                    t_r + r * P32_W + 64,
+                                    reg.vcast(y1, dt.bfloat16, mask=fm, rounding=RoundingMode.RN),
+                                    fm,
+                                    pack_mode=reg.PackMode.B32_TO_B16,
+                                )
+                                reg.vstore_pack(
+                                    nr_bf_raw,
+                                    t_r + r * P32_W + 128,
+                                    reg.vcast(y2, dt.bfloat16, mask=vl32, rounding=RoundingMode.RN),
+                                    vl32,
+                                    pack_mode=reg.PackMode.B32_TO_B16,
+                                )
+                                h0 = reg.vmula(h0, y0, pr, mask=fm)
+                                h1 = reg.vmula(h1, y1, pr, mask=fm)
+                                h2 = reg.vmula(h2, y2, pr, mask=vl32)
+                            h2 = reg.vselect(h2, z0, cond_mask=vl32)
+                            reg.vstore(h_in_raw, t_x + 0, h0, fm)
+                            reg.vstore(h_in_raw, t_x + 64, h1, fm)
+                            reg.vstore(h_in_raw, t_x + 128, h2, vl32)
+                            h_sq = reg.vmula(reg.vmula(reg.vmul(h0, h0, mask=fm), h1, h1, mask=fm), h2, h2, mask=fm)
+                            reg.vstore_first(rms_out_ub, t, reg.vreduce_sum(h_sq, mask=fm))
+                        reg.vmem_bar(mode="vst_vld")
+                    mem_copy(
+                        new_res_gm.reshape(t_dim * R_DIM, H_DIM)[0 : t_dim * R_DIM, c_off : c_off + P32_W],
+                        from_tensor(nr_bf_raw, dt.bfloat16, make_layout((t_dim * R_DIM, P32_W))),
+                    )
+                    mem_copy(
+                        from_tensor(
+                            mhc_scratch_gm, dt.float32, make_layout((8,)), offset=(rms_off_floats + owner * 8) * 4
+                        ),
+                        rms_out_ub,
+                    )
+                    if dsl.const_expr(use_p2_quant_path):
+                        dst_hin = from_tensor(
+                            mhc_scratch_gm,
+                            dt.float32,
+                            make_layout((t_dim, P32_W), stride=(H_DIM, 1)),
+                            offset=(hin_off_floats + c_off) * 4,
+                        )
+                        mem_copy(dst_hin, from_tensor(h_in_raw, dt.float32, make_layout((t_dim, P32_W))))
+                    vec_pipe_barrier(PIPE.MTE3)
+                vec_pipe_barrier(PIPE.ALL)
 
             # Phase 1: Hot UB sum -> new_res + h_in + rms_sq + 24-output matvec
             pass
@@ -2283,31 +2368,31 @@ def build_w4a_stage(spec: FusedLayerSpec, *, after_mla: bool = False):
             s5_c.arrive(PIPE.MTE3)
             s5_c.wait(PIPE.MTE2)
 
-            if sub == 1 and core >= 29 - (WORLD_SIZE - 1) and core <= 28:
+            if sub == 1 and core > epoch_owner - (WORLD_SIZE - 1) and core <= epoch_owner:
                 vec_pipe_barrier(PIPE.ALL)
-                peer = rank ^ (29 - core)
+                peer = rank ^ (epoch_owner + 1 - core)
                 _w4a_parallel_done(peers, rank, peer, slot, epoch)
-                if core == 28:
+                if core == epoch_owner:
                     scalar.vec_store_bypass(_counter(window).ptr(0), epoch + dt.uint64(1))
                     scalar.data_barrier(scope="gm")
 
-            if aiv_id == 59 or aiv_id == 61 or aiv_id == 63:
-                pair_id = (aiv_id - 59) // 2
+            if sub == 1 and aiv_id >= sink_start and aiv_id < sink_start + 6:
+                pair_id = (aiv_id - sink_start) // 2
                 tok0 = pair_id * 2
                 if dsl.const_expr(n1_full):
                     p_pair = from_tensor(
-                        w4a_cold_ub, dt.float32, make_layout((2 * NUM_CORES * PART_STRIDE,)), offset=1536
+                        w4a_cold_ub, dt.float32, make_layout((2 * TRACK_OWNERS * PART_STRIDE,)), offset=1536
                     )
                 else:
-                    p_pair = Buffer(MemLoc.UB, dt.float32, make_layout((2 * NUM_CORES * PART_STRIDE,)))
+                    p_pair = Buffer(MemLoc.UB, dt.float32, make_layout((2 * TRACK_OWNERS * PART_STRIDE,)))
                 if dsl.const_expr(t_dim == 6):
                     mem_copy(
                         p_pair,
                         from_tensor(
                             mhc_scratch_gm,
                             dt.float32,
-                            make_layout((2 * NUM_CORES * PART_STRIDE,)),
-                            offset=tok0 * NUM_CORES * PART_STRIDE * 4,
+                            make_layout((2 * TRACK_OWNERS * PART_STRIDE,)),
+                            offset=tok0 * TRACK_OWNERS * PART_STRIDE * 4,
                         ),
                     )
                 else:
@@ -2317,27 +2402,27 @@ def build_w4a_stage(spec: FusedLayerSpec, *, after_mla: bool = False):
                             from_tensor(
                                 mhc_scratch_gm,
                                 dt.float32,
-                                make_layout((2 * NUM_CORES * PART_STRIDE,)),
-                                offset=tok0 * NUM_CORES * PART_STRIDE * 4,
+                                make_layout((2 * TRACK_OWNERS * PART_STRIDE,)),
+                                offset=tok0 * TRACK_OWNERS * PART_STRIDE * 4,
                             ),
                         )
                     else:
                         mem_copy(
-                            p_pair[: NUM_CORES * PART_STRIDE],
+                            p_pair[: TRACK_OWNERS * PART_STRIDE],
                             from_tensor(
                                 mhc_scratch_gm,
                                 dt.float32,
-                                make_layout((NUM_CORES * PART_STRIDE,)),
-                                offset=4 * NUM_CORES * PART_STRIDE * 4,
+                                make_layout((TRACK_OWNERS * PART_STRIDE,)),
+                                offset=4 * TRACK_OWNERS * PART_STRIDE * 4,
                             ),
                         )
                         mem_copy(
-                            p_pair[NUM_CORES * PART_STRIDE : 2 * NUM_CORES * PART_STRIDE],
+                            p_pair[TRACK_OWNERS * PART_STRIDE : 2 * TRACK_OWNERS * PART_STRIDE],
                             from_tensor(
                                 mhc_scratch_gm,
                                 dt.float32,
-                                make_layout((NUM_CORES * PART_STRIDE,)),
-                                offset=4 * NUM_CORES * PART_STRIDE * 4,
+                                make_layout((TRACK_OWNERS * PART_STRIDE,)),
+                                offset=4 * TRACK_OWNERS * PART_STRIDE * 4,
                             ),
                         )
                 vec_pipe_barrier(PIPE.ALL)
@@ -2357,10 +2442,10 @@ def build_w4a_stage(spec: FusedLayerSpec, *, after_mla: bool = False):
                     vl8 = reg.create_mask("vl8", elem_bits=32)
                     iot = reg.varange(dt.uint32(0), dt.uint32)
                     s0 = reg.vload(p_pair, 0)
-                    s1 = reg.vload(p_pair, NUM_CORES * PART_STRIDE)
+                    s1 = reg.vload(p_pair, TRACK_OWNERS * PART_STRIDE)
                     for kk in dsl_range(1, 16, unroll=4):
                         s0 = reg.vadd(s0, reg.vload(p_pair, kk * 64), mask=fm)
-                        s1 = reg.vadd(s1, reg.vload(p_pair, NUM_CORES * PART_STRIDE + kk * 64), mask=fm)
+                        s1 = reg.vadd(s1, reg.vload(p_pair, TRACK_OWNERS * PART_STRIDE + kk * 64), mask=fm)
                     hi32 = reg.vadds(iot, dt.uint32(32), mask=vl32)
                     acc0 = reg.vadd(s0, reg.vgather_reg(s0, hi32), mask=vl32)
                     acc1 = reg.vadd(s1, reg.vgather_reg(s1, hi32), mask=vl32)
@@ -2508,11 +2593,12 @@ def build_w4a_stage(spec: FusedLayerSpec, *, after_mla: bool = False):
 
             if dsl.const_expr(not use_p2_quant_path):
                 if sub == 0:
-                    rms_all = from_tensor(fn_raw, dt.float32, make_layout((NUM_CORES * 8,)), offset=0)
+                    c_off = core * P32_W
+                    rms_all = from_tensor(fn_raw, dt.float32, make_layout((TRACK_OWNERS * 8,)), offset=0)
                     mem_copy(
                         rms_all,
                         from_tensor(
-                            mhc_scratch_gm, dt.float32, make_layout((NUM_CORES * 8,)), offset=rms_off_floats * 4
+                            mhc_scratch_gm, dt.float32, make_layout((TRACK_OWNERS * 8,)), offset=rms_off_floats * 4
                         ),
                     )
                     vec_pipe_barrier(PIPE.ALL)
@@ -2606,13 +2692,13 @@ def build_w4a_stage(spec: FusedLayerSpec, *, after_mla: bool = False):
                     chk2 = aiv_id - tok2 * P2_CHUNKS
                     c2_off = chk2 * P2_W
                     # Alias dead 60 KB fn_raw to stay within 32 VEC buf_id capacity.
-                    rms_all = from_tensor(fn_raw, dt.float32, make_layout((NUM_CORES * 8,)), offset=0)
+                    rms_all = from_tensor(fn_raw, dt.float32, make_layout((TRACK_OWNERS * 8,)), offset=0)
                     h_row = from_tensor(fn_raw, dt.float32, make_layout((P2_W,)), offset=1024)
                     g_row = from_tensor(fn_raw, dt.bfloat16, make_layout((P2_W,)), offset=5120)
                     mem_copy(
                         rms_all,
                         from_tensor(
-                            mhc_scratch_gm, dt.float32, make_layout((NUM_CORES * 8,)), offset=rms_off_floats * 4
+                            mhc_scratch_gm, dt.float32, make_layout((TRACK_OWNERS * 8,)), offset=rms_off_floats * 4
                         ),
                     )
                     mem_copy(

@@ -14,6 +14,7 @@ from typing import Any
 
 import torch
 
+from .._internal.core_grid import TRACK_F_GRID, CoreGrid, stream_grid
 from .._internal.sync_contract import STANDALONE_HC_GATE_READY, STANDALONE_HC_REDUCE_READY
 
 SUPPORTED_TOKENS = (5, 6)
@@ -1022,8 +1023,10 @@ def run_hc_boot(
 
 
 @cache
-def compile_gate_hc(with_post: bool = True):
+def compile_gate_hc(with_post: bool = True, grid: CoreGrid = TRACK_F_GRID):
     t_dim = 6
+    workers = grid.num_aiv
+    gate_workers = workers - NUM_WORKERS
     emit_qkv = True
     import cannbotdsl as d
     from cannbotdsl import (
@@ -1251,10 +1254,19 @@ def compile_gate_hc(with_post: bool = True):
                 fn_gm, dt.float32, make_layout((OUT_C * R_FIXED, W_COLS), stride=(H_FIXED, 1)), offset=c_off * 4
             )
             mem_copy(fn_ub, src, options=copy_options(l2_cache_ctl=CACHE_BYPASS))
-        else:
+        elif aiv < NUM_WORKERS + t_dim * R_FIXED:
             idx = aiv - NUM_WORKERS
             slot = Buffer(MemLoc.UB, dt.float32, make_layout((8,)))
-            _compute_gate(idx, res_gm, kv_gm, q_gm, k_gm, slot, gate_eps, ff_gm, post_gm, comb_gm, mask_gm, result_gm)
+            if d.const_expr(gate_workers < t_dim * R_FIXED):
+                # Each gate owns a distinct output row. Drain both jobs before the shared fence.
+                for job in d.range(idx, t_dim * R_FIXED, gate_workers):
+                    _compute_gate(
+                        job, res_gm, kv_gm, q_gm, k_gm, slot, gate_eps, ff_gm, post_gm, comb_gm, mask_gm, result_gm
+                    )
+            else:
+                _compute_gate(
+                    idx, res_gm, kv_gm, q_gm, k_gm, slot, gate_eps, ff_gm, post_gm, comb_gm, mask_gm, result_gm
+                )
         syncg = BlockSync("all_vec_to_vec", flag_id=STANDALONE_HC_GATE_READY)
         syncg.arrive(PIPE.MTE3)
         syncg.wait(PIPE.MTE2)
@@ -1734,7 +1746,7 @@ def compile_gate_hc(with_post: bool = True):
         norm_eps: dt.float32,
         hc_eps: dt.float32,
     ):
-        _gate_hc_kernel[64](
+        _gate_hc_kernel[workers](
             res_gm,
             pre_gm,
             fn_gm,
@@ -1820,7 +1832,7 @@ def run_gate_hc_tail_collapse(
     with_post: bool,
 ) -> torch.Tensor:
     """Fuse six-row Engram gate and HC collapse using explicitly bound buffers."""
-    compile_gate_hc(with_post)(
+    compile_gate_hc(with_post, stream_grid(torch.npu.current_stream()))(
         hidden,
         pre_mix,
         projection,

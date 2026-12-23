@@ -8,6 +8,7 @@ import torch
 from torch.nn import functional as F
 
 from .._internal.checks import check_device, check_tensor
+from .._internal.core_grid import stream_grid
 from .._internal.scratch import ScratchPool
 from ..comm import UbMemWindowContext, wait_for_ubmem_producer
 from ..fused_layer.spec import BackEndKind, FrontEndKind, FusedLayerSpec, MHCInputs, MHCOutputs
@@ -149,6 +150,7 @@ class TP8FP4MoERunner:
         ):
             check_tensor(plane, (size,), torch.uint8)
 
+        grid = stream_grid(npu.current_stream())
         compiling_graph = npu.is_current_stream_capturing()
         if compiling_graph and capture is None:
             raise ValueError("Pass a graph-specific capture token")
@@ -160,9 +162,9 @@ class TP8FP4MoERunner:
             tsplit=self.config.tsplit,
             fast_gate=self.config.fast_gate,
         )
-        single = compile_local_fp4(config, draft=self.draft, batched=False)
+        single = compile_local_fp4(config, draft=self.draft, batched=False, grid=grid)
         batched = not self.draft and rows < tokens <= 2048 and not compiling_graph
-        program = compile_local_fp4(config, draft=False, batched=True) if batched else single
+        program = compile_local_fp4(config, draft=False, batched=True, grid=grid) if batched else single
         ids = topk_ids.to(torch.int64).contiguous()
         probabilities = topk_weights.float().contiguous()
         pad = -tokens % rows
@@ -241,6 +243,7 @@ class TP8FP4MoERunner:
             or weights.image_mask is None
         ):
             raise ValueError("Fused FP4 decode requires shared expert planes, gate, biases and mask")
+        grid = stream_grid(torch.npu.current_stream())
         if packed_activation is None:
             import torch_npu
 
@@ -333,7 +336,7 @@ class TP8FP4MoERunner:
             w4b_gsf_stride=scale_stride,
             fp4_moe=self.config,
         )
-        compile_w4b_standalone(spec)(
+        compile_w4b_standalone(spec, grid)(
             *local_arguments,
             ubmem_ctx.window,
             ubmem_ctx.rank,

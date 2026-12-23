@@ -3,6 +3,9 @@
 `ascend-dsv41-kernels` provides the `dsv41_kernels` Python package. Its reference
 is the Ascend 950DT TP8 decode path at `ba7e58d`. See [the architecture and ABI](docs/ARCHITECTURE_RFC.md).
 
+For standalone MIX LMHead and Track F builds, see the [AscendC build, grid coverage
+and device checks](docs/ASCENDC_AOT.md).
+
 ## Build and check
 
 Use Python 3.10 or newer. For CPU inspection use a clean virtual environment.

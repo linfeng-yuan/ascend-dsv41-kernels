@@ -55,11 +55,13 @@ def try_tp8_lmhead_projection(
     if cached is None or cached[0] != identity:
         if capturing:
             return None
-        specializations: set[tuple[int, bool, bool]] = set()
+        specializations: set[tuple[Any, ...]] = set()
         cached = (identity, pack_lmhead(weight.detach()), specializations)
         if cache_owner is not None:
             cache_owner._dsv41_lmhead = cached
-    key = (rows, gather, greedy)
+    from .._internal.core_grid import stream_grid
+
+    key = (rows, gather, greedy, stream_grid(torch.npu.current_stream()))
     if capturing and key not in cached[2]:
         return None
     result = run_tp8_lmhead(hidden_states, cached[1], ubmem_ctx=ubmem_ctx if gather else None, greedy=greedy)
@@ -83,7 +85,12 @@ def try_tp8_mix_lmhead_projection(
     cache_owner: Any = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, list[torch.Tensor] | None] | None:
     """Validate MIX LM-head inputs, reuse cached packed LM-head weights, and launch fused MIX kernel."""
+    from .._internal.core_grid import stream_grid
     from . import compile_mix_lmhead, pack_lmhead, run_tp8_mix_lmhead
+
+    if x.device.type != "npu" or x.ndim != 2:
+        return None
+    grid = stream_grid(torch.npu.current_stream())
 
     identity = weight_identity(weight)
     cached = getattr(cache_owner, "_dsv41_lmhead", None) if cache_owner is not None else None
@@ -96,6 +103,8 @@ def try_tp8_mix_lmhead_projection(
                 tuple(t.data_ptr() for t in aux_outputs) if aux_outputs is not None else (),
             )
             fkey = (
+                grid,
+                float(norm_eps),
                 x.shape[0],
                 x.data_ptr(),
                 residual.data_ptr(),
@@ -132,9 +141,7 @@ def try_tp8_mix_lmhead_projection(
         or any(t.dtype != torch.float32 for t in (post, comb, pre))
     ):
         return None
-    if aux_inputs is not None and (
-        len(aux_inputs) != 3 or any(t.shape != (rows, 4, 5120) for t in aux_inputs)
-    ):
+    if aux_inputs is not None and (len(aux_inputs) != 3 or any(t.shape != (rows, 4, 5120) for t in aux_inputs)):
         return None
 
     if cached is None or cached[0] != identity:
@@ -145,7 +152,7 @@ def try_tp8_mix_lmhead_projection(
         if cache_owner is not None:
             cache_owner._dsv41_lmhead = cached
             cache_owner._dsv41_mix_fast = {}
-    key = ("mix", rows, aux_inputs is not None, greedy)
+    key = ("mix", rows, aux_inputs is not None, greedy, grid)
     if capturing and key not in cached[2]:
         return None
     if not capturing and cache_owner is not None and (aux_inputs is None or aux_outputs is not None):
@@ -162,7 +169,17 @@ def try_tp8_mix_lmhead_projection(
         out_t = x.new_empty((rows, 16160))
         pairs_t = x.new_empty((1, 96), dtype=torch.float32) if greedy else None
         call_args: list[Any] = [
-            x, residual, post, comb, pre, norm_weight.detach(), float(norm_eps), cached[1], norm_gm, rms_scr, out_t
+            x,
+            residual,
+            post,
+            comb,
+            pre,
+            norm_weight.detach(),
+            float(norm_eps),
+            cached[1],
+            norm_gm,
+            rms_scr,
+            out_t,
         ]
         if pairs_t is not None:
             call_args.append(pairs_t.view(-1))
@@ -182,6 +199,8 @@ def try_tp8_mix_lmhead_projection(
             tuple(t.data_ptr() for t in aux_outputs) if aux_outputs is not None else (),
         )
         fkey = (
+            grid,
+            float(norm_eps),
             rows,
             x.data_ptr(),
             residual.data_ptr(),

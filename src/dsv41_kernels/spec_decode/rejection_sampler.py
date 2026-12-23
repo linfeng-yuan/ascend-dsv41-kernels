@@ -25,7 +25,7 @@ from .._internal.checks import check_device, check_tensor
 from .._internal.programs import device_program
 from .._internal.sampling import _TL_RAND_MIN, spec_step_seed
 from ..comm import UbMemWindowContext
-from ..comm.config import GREEDY_INBOX_OFFSET
+from ..comm.config import GREEDY_INBOX_OFFSET, WORLD_SIZE
 
 
 @triton.jit
@@ -487,7 +487,6 @@ def _compile_opt65():
         CACHE_NOTALLOC_KEEP,
         PIPE,
         WINDOW_BYTES,
-        WORLD_SIZE,
         Buffer,
         MemLoc,
         Tensor,
@@ -818,7 +817,7 @@ def greedy_sample(
         inbox = ubmem_ctx.private_window()
         program = _compile_opt65()
         peers = pairs.new_empty((6, 64, 2))
-        ubmem_ctx.prepare_launch(pairs)
+        ubmem_ctx.prepare_launch(pairs, aiv=WORLD_SIZE)
         program(pairs.view(torch.bfloat16).view(-1), peers.view(torch.bfloat16).view(-1), inbox, ubmem_ctx.rank)
         drafted = pairs.new_empty((1,), dtype=torch.int64)
         verified = torch.empty_like(drafted)

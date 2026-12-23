@@ -39,14 +39,21 @@ def probe(device: object) -> tuple[bool, bool, int, int, bool, str]:
             name = torch.npu.get_device_name()
             props = torch.npu.get_device_properties(torch.npu.current_device())
             cube, vector = int(props.cube_core_num), int(props.vector_core_num)
-            if not name.startswith("Ascend950") or "950PR" in name or (cube, vector) != (32, 64):
-                return dsl, triton, cube, vector, False, f"Expected 950DT 32/64, found {name} {cube}/{vector}"
+            if not name.startswith("Ascend950") or "950PR" in name or (cube, vector) not in ((32, 64), (36, 72)):
+                return (
+                    dsl,
+                    triton,
+                    cube,
+                    vector,
+                    False,
+                    f"Full TP8 requires 950DT 32/64 or 36/72, found {name} {cube}/{vector}",
+                )
             version = npu_extension.utils.get_cann_version()
             if not version or str(version).split(".")[:2] != ["9", "3"]:
                 return dsl, triton, cube, vector, False, f"Expected CANN 9.3, found {version or 'unknown version'}"
             import_module("triton.language")
-            quota = import_module("cannbotdsl").get_platform_info()
-            if quota.cube_core_num < cube or quota.vector_core_num < vector:
+            quota = torch.npu.get_stream_limit(torch.npu.current_stream())
+            if quota["cube_core_num"] < cube or quota["vector_core_num"] < vector:
                 return dsl, triton, cube, vector, False, "Insufficient stream core quota for resident grid barriers"
     except _PROBE_ERRORS as exc:
         return dsl, triton, cube, vector, False, f"NPU probe failed: {exc}"

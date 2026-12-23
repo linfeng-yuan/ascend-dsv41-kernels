@@ -19,6 +19,7 @@ from functools import cache
 
 import torch
 
+from .._internal.core_grid import SUPPORTED_AIC, TRACK_F_GRID, CoreGrid, select_grid
 from .config import AttentionKernelConfig
 
 _DEFAULT_CONFIG = AttentionKernelConfig()
@@ -104,8 +105,15 @@ _COST_M_PART = 6
 
 
 def _get_cube_core_num(device=None):
-    """Return the cube-core count of the active NPU (same source as the consumer)."""
-    return int(torch.npu.get_device_properties(device).cube_core_num)
+    """Bound the shared metadata and consumer grid by the current stream."""
+    stream = torch.npu.current_stream(device)
+    limits = torch.npu.get_stream_limit(stream)
+    available = min(limits["cube_core_num"], limits["vector_core_num"] // 2)
+    # Both the plan builder and its consumer have to agree on the resident
+    # grid even for an intermediate quota, e.g. 30/60 selects the 28/56 plan.
+    if available < min(SUPPORTED_AIC):
+        return available
+    return select_grid(limits["cube_core_num"], limits["vector_core_num"]).num_aic
 
 
 # AICPU planner: preserve the fixed 1024 batch-relative FA/FD metadata contract.
@@ -816,25 +824,31 @@ def _allocate_mla_workspace(
     return storage, None
 
 
+def fused_mla_workspace_bytes(num_tokens: int, swa_only: bool, grid: CoreGrid = TRACK_F_GRID) -> tuple[int, int]:
+    """Return both byte counts for the R21/WO_A and Track F launch layout."""
+    if num_tokens not in (5, 6) or (num_tokens == 5 and not swa_only):
+        raise ValueError("Fused MLA requires five SWA-only rows or six rows")
+    blocks = grid.num_aic
+    columns = _addr_tab_w(256 if num_tokens == 5 else 128)
+    if not swa_only:
+        columns += _addr_tab_w(512)
+    return blocks * WS_BYTES_PER_CORE, (num_tokens + blocks) * columns * 4
+
+
 def allocate_fused_mla_workspace(
     metadata: torch.Tensor, *, num_tokens: int, swa_only: bool
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Allocate the workspace and address views for one 32-Cube fused MLA launch.
+    """Allocate the workspace and address views for one resident fused MLA launch.
 
     Pass the launch's MLA metadata and the same `num_tokens` and `swa_only`
     values used by the fused layer. Supports five-row draft SWA and six-row
     SWA or compressed MLA. The caller owns and may reuse both uint8 views for
     ordered launches or graph replay.
     """
-    if num_tokens not in (5, 6) or (num_tokens == 5 and not swa_only):
-        raise ValueError("Fused MLA requires five SWA-only rows or six rows")
     blocks = _get_cube_core_num(metadata.device)
-    if blocks != 32:
-        raise ValueError(f"Fused MLA requires 32 Cube cores, got {blocks}")
-    columns = _addr_tab_w(256 if num_tokens == 5 else 128)
-    if not swa_only:
-        columns += _addr_tab_w(512)
-    workspace, addresses = _allocate_mla_workspace(metadata, blocks, (num_tokens + blocks) * columns * 4)
+    grid = CoreGrid(blocks, 2 * blocks)
+    _, address_bytes = fused_mla_workspace_bytes(num_tokens, swa_only, grid)
+    workspace, addresses = _allocate_mla_workspace(metadata, grid.num_aic, address_bytes)
     assert addresses is not None
     return workspace, addresses
 
@@ -934,7 +948,7 @@ def run_qsmla_n8(
         and cmp_sparse_indices.shape[2] == 512
         and ori_topk_length is not None
         and cmp_topk_length is not None
-        and blocks >= 30
+        and blocks >= 28
     ):
         addr_mode = "compact32" if addr_mode == "local32" else "decode"
     elif (

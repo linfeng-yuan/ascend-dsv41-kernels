@@ -39,8 +39,8 @@ from .config import (
     GATHER_AIVS_PER_PEER,
     GATHER_SLICE_ELEMENTS,
     LARGE_AG_AIV_BLOCKS,
-    LARGE_AG_AIVS_PER_PEER,
     LARGE_AG_DMA_ELEMENTS,
+    LARGE_AG_GRIDS,
     LARGE_AG_MAX_AIV_COL_ELEMS,
     LARGE_AG_MAX_LOCAL_NUMEL,
     MAX_GATHER_LOCAL_NUMEL,
@@ -345,8 +345,10 @@ def _large_ag_2d_kernel(
     strided: Constexpr[bool],
     published: Constexpr[bool],
     pause: Constexpr[int],
+    blocks: Constexpr[int],
 ):
-    """64-AIV 2D-Direct Ring-Pull AllGather: [T, C] -> [T, WORLD_SIZE * C] (zero permute)."""
+    """2D-Direct Ring-Pull AllGather: [T, C] -> [T, WORLD_SIZE * C] (zero permute)."""
+    workers = blocks // WORLD_SIZE
     block = dtypes.int64(get_block_idx())
     rank = dtypes.int64(rank_id)
     total_cols = cols * WORLD_SIZE
@@ -364,10 +366,10 @@ def _large_ag_2d_kernel(
     # A preceding vocabulary kernel on this stream can publish the entire
     # shard directly. The epoch, peer handshake and DONE fence are unchanged.
     if not dsl.const_expr(published):
-        # Phase 1: All 64 AIVs publish flat local slice into window[slot].
+        # Phase 1: All AIVs publish flat local slice into window[slot].
         tot_chunks = local_numel // LARGE_AG_DMA_ELEMENTS
-        w_s = (block * tot_chunks // LARGE_AG_AIV_BLOCKS) * LARGE_AG_DMA_ELEMENTS
-        w_e = ((block + 1) * tot_chunks // LARGE_AG_AIV_BLOCKS) * LARGE_AG_DMA_ELEMENTS
+        w_s = (block * tot_chunks // blocks) * LARGE_AG_DMA_ELEMENTS
+        w_e = ((block + 1) * tot_chunks // blocks) * LARGE_AG_DMA_ELEMENTS
         if w_e > w_s:
             off = w_s
             while off < w_e:
@@ -393,13 +395,13 @@ def _large_ag_2d_kernel(
         _poll_peers(window, rank, arrive_offset, slot_index(slot + 1), epoch, pause)
     global_sync_all()
 
-    # Phase 3: 64 AIVs ring-shifted 2D-direct pull -> output[t, peer * cols + c_s : peer * cols + c_e].
-    peer_grp = block // LARGE_AG_AIVS_PER_PEER
-    sub = block % LARGE_AG_AIVS_PER_PEER
+    # Phase 3: Ring-shifted 2D-direct pull -> output[t, peer * cols + c_s : peer * cols + c_e].
+    peer_grp = block // workers
+    sub = block % workers
     peer = (rank + peer_grp) % WORLD_SIZE
     col_chunks = cols // LARGE_AG_DMA_ELEMENTS
-    c_s = (sub * col_chunks // LARGE_AG_AIVS_PER_PEER) * LARGE_AG_DMA_ELEMENTS
-    c_e = ((sub + 1) * col_chunks // LARGE_AG_AIVS_PER_PEER) * LARGE_AG_DMA_ELEMENTS
+    c_s = (sub * col_chunks // workers) * LARGE_AG_DMA_ELEMENTS
+    c_e = ((sub + 1) * col_chunks // workers) * LARGE_AG_DMA_ELEMENTS
     c_cnt = c_e - c_s
     peer_base = dtypes.int64(peers[peer]) + slot_base
 
@@ -450,8 +452,9 @@ def _large_ag_2d(
     rows: dtypes.int64,
     cols: dtypes.int64,
     pause: Constexpr[int],
+    blocks: Constexpr[int],
 ):
-    _large_ag_2d_kernel[LARGE_AG_AIV_BLOCKS](source, output, window, rank, rows, cols, False, False, pause)
+    _large_ag_2d_kernel[blocks](source, output, window, rank, rows, cols, False, False, pause, blocks)
 
 
 @host
@@ -463,14 +466,17 @@ def _r18_ag_2d(
     rows: dtypes.int64,
     cols: dtypes.int64,
     pause: Constexpr[int],
+    blocks: Constexpr[int],
 ):
-    _large_ag_2d_kernel[LARGE_AG_AIV_BLOCKS](source, output, window, rank, rows, cols, True, False, pause)
+    _large_ag_2d_kernel[blocks](source, output, window, rank, rows, cols, True, False, pause, blocks)
 
 
 def compile_large_all_gather_2d(
-    *, strided: bool = False, poll_pause_cycles: int = POLL_PAUSE_CYCLES
+    *, strided: bool = False, poll_pause_cycles: int = POLL_PAUSE_CYCLES, blocks: int = LARGE_AG_AIV_BLOCKS
 ) -> Callable[..., Any]:
     """Compile rank-interleaved BF16 gather over contiguous 32-column tiles."""
+    if blocks not in LARGE_AG_GRIDS:
+        raise ValueError(f"Unsupported AllGather grid {blocks}")
     src_len = dsl.Dim(
         "src_numel", min=LARGE_AG_DMA_ELEMENTS, max=LARGE_AG_MAX_LOCAL_NUMEL, multiple_of=LARGE_AG_DMA_ELEMENTS
     )
@@ -489,6 +495,7 @@ def compile_large_all_gather_2d(
         dtypes.int64,
         dtypes.int64,
         pause=poll_pause_cycles,
+        blocks=blocks,
     )
 
 
@@ -501,12 +508,14 @@ def _zb_ag_2d_kernel(
     rows: dtypes.int64,
     cols: dtypes.int64,
     pause: Constexpr[int],
+    blocks: Constexpr[int],
 ):
-    """OPT-46: 64-AIV 1-Hop Zero-Barrier Direct-UB Push (LL_SAFE) 2D AllGather.
+    """OPT-46: 1-Hop Zero-Barrier Direct-UB Push (LL_SAFE) 2D AllGather.
 
     Eliminates local source->window staging, local-rank window roundtrip, ARRIVE RTT,
     and 2 of 3 global_sync_all() barriers. Fits inside existing PMSG_LL_PER_RANK_BYTES (64 KB/rank).
     """
+    workers = blocks // WORLD_SIZE
     block = dtypes.int64(get_block_idx())
     rank = dtypes.int64(rank_id)
     total_cols = cols * WORLD_SIZE
@@ -515,19 +524,19 @@ def _zb_ag_2d_kernel(
     slot = slot_index(dtypes.int64(epoch))
     slot_base = DATA_OFFSET + slot * SLOT_BYTES
     ll_tok = (dtypes.uint64(0x5A3CE719) << 32) | (epoch & dtypes.uint64(0xFFFFFFFF))
-    sub_stride = PMSG_LL_PER_RANK_BYTES // LARGE_AG_AIVS_PER_PEER
+    sub_stride = (PMSG_LL_PER_RANK_BYTES // workers // CACHE_LINE_BYTES) * CACHE_LINE_BYTES
     flag_off = sub_stride - CACHE_LINE_BYTES
 
     peers = Buffer(MemLoc.UB, dtypes.uint64, make_layout((WORLD_SIZE,)))
     mem_copy(from_tensor(peers, dtypes.uint32, make_layout((2 * WORLD_SIZE,))), _peer_table(window))
     _dma_to_scalar()
 
-    peer_grp = block // LARGE_AG_AIVS_PER_PEER
-    sub = block % LARGE_AG_AIVS_PER_PEER
+    peer_grp = block // workers
+    sub = block % workers
     peer = (rank + peer_grp) % WORLD_SIZE
     col_chunks = cols // LARGE_AG_DMA_ELEMENTS
-    c_s = (sub * col_chunks // LARGE_AG_AIVS_PER_PEER) * LARGE_AG_DMA_ELEMENTS
-    c_e = ((sub + 1) * col_chunks // LARGE_AG_AIVS_PER_PEER) * LARGE_AG_DMA_ELEMENTS
+    c_s = (sub * col_chunks // workers) * LARGE_AG_DMA_ELEMENTS
+    c_e = ((sub + 1) * col_chunks // workers) * LARGE_AG_DMA_ELEMENTS
     c_cnt = c_e - c_s
     slice_elems = rows * c_cnt
 
@@ -628,12 +637,17 @@ def _zb_ag_2d(
     rows: dtypes.int64,
     cols: dtypes.int64,
     pause: Constexpr[int],
+    blocks: Constexpr[int],
 ):
-    _zb_ag_2d_kernel[LARGE_AG_AIV_BLOCKS](source, output, window, rank, rows, cols, pause)
+    _zb_ag_2d_kernel[blocks](source, output, window, rank, rows, cols, pause, blocks)
 
 
-def compile_zb_all_gather_2d(*, poll_pause_cycles: int = POLL_PAUSE_CYCLES) -> Callable[..., Any]:
+def compile_zb_all_gather_2d(
+    *, poll_pause_cycles: int = POLL_PAUSE_CYCLES, blocks: int = LARGE_AG_AIV_BLOCKS
+) -> Callable[..., Any]:
     """Compile the TP8 BF16 collective with a fixed device polling interval."""
+    if blocks not in LARGE_AG_GRIDS:
+        raise ValueError(f"Unsupported AllGather grid {blocks}")
     src_len = dsl.Dim(
         "src_numel", min=LARGE_AG_DMA_ELEMENTS, max=LARGE_AG_MAX_LOCAL_NUMEL, multiple_of=LARGE_AG_DMA_ELEMENTS
     )
@@ -652,6 +666,7 @@ def compile_zb_all_gather_2d(*, poll_pause_cycles: int = POLL_PAUSE_CYCLES) -> C
         dtypes.int64,
         dtypes.int64,
         pause=poll_pause_cycles,
+        blocks=blocks,
     )
 
 

@@ -6,6 +6,7 @@ import triton
 import triton.language as tl
 
 from .._internal.checks import check_device, check_tensor
+from .._internal.core_grid import CoreGrid, stream_grid
 from .._internal.programs import device_program
 from .._internal.sampling import _log1p_neg_stable, murmur3_uniform32, spec_step_seed
 from .._internal.sync_contract import MARKOV_EMB_READY, MARKOV_NEXT_SYNC, MARKOV_REDUCE_SYNC
@@ -151,7 +152,7 @@ def _opt65_swa_plan5(
 
 
 @device_program
-def _compile(local: bool, sharded: bool, wide: bool, pause: int):
+def _compile(local: bool, sharded: bool, wide: bool, pause: int, grid: CoreGrid):
     import cannbotdsl as d
     from cannbotdsl import (
         PIPE,
@@ -203,6 +204,10 @@ def _compile(local: bool, sharded: bool, wide: bool, pause: int):
     senders = 1 if ordered else WORLD_SIZE
     assert CACHE_LINE_BYTES == 64 and FLAG_ROW_BYTES == WORLD_SIZE * 64
     width = C if local else V
+    num_aic = grid.num_aic
+    waves = grid.markov_waves
+    aivs_p = grid.num_aiv // WORLD_SIZE
+    pack_size = ((C // 32 + aivs_p - 1) // aivs_p) * 32
     ctrl_mask = (1 << 56) | (1 << 48)
 
     @kernel(schedmode=1)
@@ -224,7 +229,6 @@ def _compile(local: bool, sharded: bool, wide: bool, pause: int):
         core = dt.int64(get_block_idx())
         sub = dt.int64(get_subblock_id())
         rank = dt.int64(rid)
-        start = core * 512 if core < 31 else dt.int64(C - 512)
         set_mmad_direction("n")
         ep = RingBuffer(MemLoc.UB, dt.float32, make_layout((16, 128)), depth=2)
         s_emb = BlockSync("all_vec_to_cube", flag_id=MARKOV_EMB_READY)
@@ -238,7 +242,11 @@ def _compile(local: bool, sharded: bool, wide: bool, pause: int):
             ay = Buffer(MemLoc.L0A, dt.bfloat16, make_layout((16, 128)))
             bx = RingBuffer(MemLoc.L0B, dt.bfloat16, make_layout((128, 128)), depth=2)
             acc = Buffer(MemLoc.L0C, dt.float32, make_layout((16, 128)))
-            mem_copy(b, w2[start : start + 512, 0:R], options=copy_options(l2_cache_ctl=2))
+            # The first four lanes of a 28-Cube grid must alternate between two weights.
+            if d.const_expr(waves == 1):
+                if d.const_expr(num_aic == 32) or core < 32:
+                    start = core * 512 if core < 31 else dt.int64(C - 512)
+                    mem_copy(b, w2[start : start + 512, 0:R], options=copy_options(l2_cache_ctl=2))
             for step in d.range(S):
                 if d.const_expr(ordered):
                     if step == 0:
@@ -252,14 +260,20 @@ def _compile(local: bool, sharded: bool, wide: bool, pause: int):
                     mem_copy(a[:1, None], embeds[step : step + 1, 0:R], options=copy_options(l2_cache_ctl=2))
                 mem_copy(ax, tile_slice(a, (16, 128), (0, 0)))
                 mem_copy(ay, tile_slice(a, (16, 128), (0, 1)))
-                for t in d.range(4):
-                    mem_copy(bx.next_write(), tile_slice(b, (128, 128), (t, 0)))
-                    matmul(acc, ax, bx.next_read(), init=True, unit_flag=2)
-                    mem_copy(bx.next_write(), tile_slice(b, (128, 128), (t, 1)))
-                    matmul(acc, ay, bx.next_read(), init=False, unit_flag=3)
-                    dst = ep.next_write()
-                    mem_copy(dst[:1, None], acc[:1, None], options=copy_options(unit_flag=3))
-                cube_pipe_barrier(PIPE.ALL)
+                for wave in range_constexpr(waves):
+                    owner = core + wave * num_aic
+                    if d.const_expr(num_aic == 32) or owner < 32:
+                        if d.const_expr(waves > 1):
+                            start = owner * 512 if owner < 31 else dt.int64(C - 512)
+                            mem_copy(b, w2[start : start + 512, 0:R], options=copy_options(l2_cache_ctl=2))
+                        for t in d.range(4):
+                            mem_copy(bx.next_write(), tile_slice(b, (128, 128), (t, 0)))
+                            matmul(acc, ax, bx.next_read(), init=True, unit_flag=2)
+                            mem_copy(bx.next_write(), tile_slice(b, (128, 128), (t, 1)))
+                            matmul(acc, ay, bx.next_read(), init=False, unit_flag=3)
+                            dst = ep.next_write()
+                            mem_copy(dst[:1, None], acc[:1, None], options=copy_options(unit_flag=3))
+                        cube_pipe_barrier(PIPE.ALL)
 
         if is_aiv():
             saved = get_ctrl()
@@ -280,13 +294,10 @@ def _compile(local: bool, sharded: bool, wide: bool, pause: int):
             row = dt.int64(ids[1])
             temp = from_tensor(ids, dt.float32, make_layout((8,)))[2]
             inv = dt.float32(1.0) / temp if temp > dt.float32(0.0) else dt.float32(1.0)
-            xcol = start
-            if d.const_expr(not local):
-                xcol = xcol + rank * C
             e = Buffer(MemLoc.UB, dt.bfloat16, make_layout((256,)))
             logits = Buffer(MemLoc.UB, dt.bfloat16, make_layout((512,)))
             rng = Buffer(MemLoc.UB, dt.float32, make_layout((512,)))
-            z = Buffer(MemLoc.UB, dt.bfloat16, make_layout((512,)))
+            scores_bf16 = Buffer(MemLoc.UB, dt.bfloat16, make_layout((waves * 512,)))
             best = Buffer(MemLoc.UB, dt.float32, make_layout((64,)))
             keys = Buffer(MemLoc.UB, dt.int32, make_layout((64,)))
             pair = Buffer(MemLoc.UB, dt.float32, make_layout((8,)))
@@ -338,57 +349,73 @@ def _compile(local: bool, sharded: bool, wide: bool, pause: int):
 
             for step in d.range(S):
                 if sub == 0:
-                    mem_copy(logits, x[step : step + 1, xcol : xcol + 512].reshape(512))
-                    if temp > dt.float32(0.0):
-                        mem_copy(rng, noise[step : step + 1, start : start + 512].reshape(512))
-                    with vf(mode="simd"):
-                        fm = reg.full_mask()
-                        reg.vstore(best, 0, reg.vdups(dt.float32(-3.4028234e38), dtype=dt.float32), fm)
-                        reg.vstore(keys, 0, reg.vdups(dt.int32(0), dtype=dt.int32), fm)
-                        reg.vmem_bar(mode="vst_vld")
-                    vec_sync_notify(PIPE.MTE2, PIPE.V, 0)
-                    vec_sync_wait(PIPE.MTE2, PIPE.V, 0)
-                    for t in d.range(4):
-                        y = from_tensor(ep.next_read(), dt.float32, make_layout((128,)))
-                        with vf(mode="simd"):
-                            fm = reg.full_mask()
-                            bv = reg.vload(best, 0)
-                            bi = reg.vload(keys, 0)
-                            for j in range_constexpr(2):
-                                col = t * 128 + j * 64
-                                raw = reg.vload_unpack(logits, col, unpack_mode=reg.UnpackMode.B16_TO_B32)
-                                bias = reg.vcast(reg.vload(y, j * 64), dt.bfloat16, mask=fm, rounding=RoundingMode.RN)
-                                v = reg.vadd(
-                                    reg.vcast(raw, dt.float32, mask=fm), reg.vcast(bias, dt.float32, mask=fm), mask=fm
+                    for wave in range_constexpr(waves):
+                        owner = core + wave * num_aic
+                        if d.const_expr(num_aic == 32) or owner < 32:
+                            start = owner * 512 if owner < 31 else dt.int64(C - 512)
+                            z = from_tensor(scores_bf16, dt.bfloat16, make_layout((512,)), offset=wave * 1024)
+                            xcol = start
+                            if d.const_expr(not local):
+                                xcol = xcol + rank * C
+                            mem_copy(logits, x[step : step + 1, xcol : xcol + 512].reshape(512))
+                            if temp > dt.float32(0.0):
+                                mem_copy(rng, noise[step : step + 1, start : start + 512].reshape(512))
+                            with vf(mode="simd"):
+                                fm = reg.full_mask()
+                                reg.vstore(best, 0, reg.vdups(dt.float32(-3.4028234e38), dtype=dt.float32), fm)
+                                reg.vstore(keys, 0, reg.vdups(dt.int32(0), dtype=dt.int32), fm)
+                                reg.vmem_bar(mode="vst_vld")
+                            vec_sync_notify(PIPE.MTE2, PIPE.V, 0)
+                            vec_sync_wait(PIPE.MTE2, PIPE.V, 0)
+                            for t in d.range(4):
+                                y = from_tensor(ep.next_read(), dt.float32, make_layout((128,)))
+                                with vf(mode="simd"):
+                                    fm = reg.full_mask()
+                                    bv = reg.vload(best, 0)
+                                    bi = reg.vload(keys, 0)
+                                    for j in range_constexpr(2):
+                                        col = t * 128 + j * 64
+                                        raw = reg.vload_unpack(logits, col, unpack_mode=reg.UnpackMode.B16_TO_B32)
+                                        bias = reg.vcast(
+                                            reg.vload(y, j * 64), dt.bfloat16, mask=fm, rounding=RoundingMode.RN
+                                        )
+                                        v = reg.vadd(
+                                            reg.vcast(raw, dt.float32, mask=fm),
+                                            reg.vcast(bias, dt.float32, mask=fm),
+                                            mask=fm,
+                                        )
+                                        rounded = reg.vcast(v, dt.bfloat16, mask=fm, rounding=RoundingMode.RN)
+                                        reg.vstore_pack(z, col, rounded, fm, pack_mode=reg.PackMode.B32_TO_B16)
+                                        score = reg.vcast(rounded, dt.float32, mask=fm)
+                                        if temp > dt.float32(0.0):
+                                            score = reg.vadd(
+                                                reg.vmuls(score, inv, mask=fm), reg.vload(rng, col), mask=fm
+                                            )
+                                        take = reg.vgt(score, bv, mask=fm)
+                                        ix = reg.varange(dt.int32(col), dt.int32)
+                                        bi = reg.vselect(ix, bi, cond_mask=take)
+                                        bv = reg.vselect(score, bv, cond_mask=take)
+                                    reg.vstore(best, 0, bv, fm)
+                                    reg.vstore(keys, 0, bi, fm)
+                                    reg.vmem_bar(mode="vst_vld")
+                            with vf(mode="simd"):
+                                fm = reg.full_mask()
+                                scores = reg.vload(best, 0)
+                                peak = reg.vdup(reg.vreduce_max(scores, mask=fm), mask=fm)
+                                invalid = reg.vdups(dt.int32(512), dtype=dt.int32)
+                                picks = reg.vselect(
+                                    reg.vload(keys, 0), invalid, cond_mask=reg.veq(scores, peak, mask=fm)
                                 )
-                                rounded = reg.vcast(v, dt.bfloat16, mask=fm, rounding=RoundingMode.RN)
-                                reg.vstore_pack(z, col, rounded, fm, pack_mode=reg.PackMode.B32_TO_B16)
-                                score = reg.vcast(rounded, dt.float32, mask=fm)
-                                if temp > dt.float32(0.0):
-                                    score = reg.vadd(reg.vmuls(score, inv, mask=fm), reg.vload(rng, col), mask=fm)
-                                take = reg.vgt(score, bv, mask=fm)
-                                ix = reg.varange(dt.int32(col), dt.int32)
-                                bi = reg.vselect(ix, bi, cond_mask=take)
-                                bv = reg.vselect(score, bv, cond_mask=take)
-                            reg.vstore(best, 0, bv, fm)
-                            reg.vstore(keys, 0, bi, fm)
-                            reg.vmem_bar(mode="vst_vld")
-                    with vf(mode="simd"):
-                        fm = reg.full_mask()
-                        scores = reg.vload(best, 0)
-                        peak = reg.vdup(reg.vreduce_max(scores, mask=fm), mask=fm)
-                        invalid = reg.vdups(dt.int32(512), dtype=dt.int32)
-                        picks = reg.vselect(reg.vload(keys, 0), invalid, cond_mask=reg.veq(scores, peak, mask=fm))
-                        pick = reg.vreduce_min(picks, mask=fm)
-                        reg.vstore_first(pair, 0, peak)
-                        offset = reg.vadds(pick, dt.int32(start + rank * C), mask=fm)
-                        reg.vstore_first(pair, 1, reg.vcast(offset, dt.float32, mask=fm))
-                        reg.vmem_bar(mode="vst_vld")
-                    vec_sync_notify(PIPE.V, PIPE.MTE3, 1)
-                    vec_sync_wait(PIPE.V, PIPE.MTE3, 1)
-                    line = from_tensor(red, dt.float32, make_layout((8,)), offset=core * 32)
-                    mem_copy(line, pair, options=copy_options(l2_cache_ctl=1))
-                    vec_pipe_barrier(PIPE.MTE3)
+                                pick = reg.vreduce_min(picks, mask=fm)
+                                reg.vstore_first(pair, 0, peak)
+                                offset = reg.vadds(pick, dt.int32(start + rank * C), mask=fm)
+                                reg.vstore_first(pair, 1, reg.vcast(offset, dt.float32, mask=fm))
+                                reg.vmem_bar(mode="vst_vld")
+                            vec_sync_notify(PIPE.V, PIPE.MTE3, 1)
+                            vec_sync_wait(PIPE.V, PIPE.MTE3, 1)
+                            line = from_tensor(red, dt.float32, make_layout((8,)), offset=owner * 32)
+                            mem_copy(line, pair, options=copy_options(l2_cache_ctl=1))
+                            vec_pipe_barrier(PIPE.MTE3)
 
                 # Release argmax immediately BEFORE hist/window 1KB HBM write!
                 s_red.arrive(PIPE.MTE3)
@@ -396,23 +423,33 @@ def _compile(local: bool, sharded: bool, wide: bool, pause: int):
 
                 if sub == 0:
                     # Overlap 1KB HBM cache/window write 100% with sub==1 8-rank argmax!
-                    if d.const_expr(sharded):
-                        if row >= 0:
-                            addr = dt.int64(cache) + row * stride0 + dt.int64(step) * stride1 + (rank * C + start) * 2
-                            hist = make_tensor(make_pointer(dt.bfloat16, addr, MemLoc.GM), make_layout((512,)))
-                            if core == 31:
-                                mem_copy(hist[224:512], z[224:512])
+                    for wave in range_constexpr(waves):
+                        owner = core + wave * num_aic
+                        if d.const_expr(num_aic == 32) or owner < 32:
+                            start = owner * 512 if owner < 31 else dt.int64(C - 512)
+                            z = from_tensor(scores_bf16, dt.bfloat16, make_layout((512,)), offset=wave * 1024)
+                            if d.const_expr(sharded):
+                                if row >= 0:
+                                    addr = (
+                                        dt.int64(cache)
+                                        + row * stride0
+                                        + dt.int64(step) * stride1
+                                        + (rank * C + start) * 2
+                                    )
+                                    hist = make_tensor(make_pointer(dt.bfloat16, addr, MemLoc.GM), make_layout((512,)))
+                                    if owner == 31:
+                                        mem_copy(hist[224:512], z[224:512])
+                                    else:
+                                        mem_copy(hist, z)
                             else:
-                                mem_copy(hist, z)
-                    else:
-                        dest = from_tensor(
-                            window, dt.bfloat16, make_layout((512,)), offset=area + (step * C + start) * 2
-                        )
-                        if core == 31:
-                            mem_copy(dest[224:512], z[224:512], options=copy_options(l2_cache_ctl=4))
-                        else:
-                            mem_copy(dest, z, options=copy_options(l2_cache_ctl=4))
-                    vec_pipe_barrier(PIPE.MTE3)
+                                dest = from_tensor(
+                                    window, dt.bfloat16, make_layout((512,)), offset=area + (step * C + start) * 2
+                                )
+                                if owner == 31:
+                                    mem_copy(dest[224:512], z[224:512], options=copy_options(l2_cache_ctl=4))
+                                else:
+                                    mem_copy(dest, z, options=copy_options(l2_cache_ctl=4))
+                            vec_pipe_barrier(PIPE.MTE3)
                 else:
                     if core < senders:
                         mem_copy(all_pairs, red, options=copy_options(l2_cache_ctl=2))
@@ -563,7 +600,6 @@ def _compile(local: bool, sharded: bool, wide: bool, pause: int):
                 s_next.arrive(PIPE.MTE3)
                 s_next.wait(PIPE.MTE2)
                 if row >= 0:
-                    aivs_p = 64 // WORLD_SIZE
                     peer = (aiv // aivs_p + rank) % WORLD_SIZE
                     stripe = aiv % aivs_p
                     lo = (stripe * 505 // aivs_p) * 32
@@ -576,7 +612,7 @@ def _compile(local: bool, sharded: bool, wide: bool, pause: int):
                         make_pointer(dt.bfloat16, dt.int64(cache) + row * stride0 + (peer * C + lo) * 2, MemLoc.GM),
                         make_layout((S, hi - lo), stride=(stride1 // 2, 1)),
                     )
-                    pack = Buffer(MemLoc.UB, dt.bfloat16, make_layout((S * 2048,)))
+                    pack = Buffer(MemLoc.UB, dt.bfloat16, make_layout((S * pack_size,)))
                     tiles = from_tensor(pack, dt.bfloat16, make_layout((S, hi - lo)))
                     mem_copy(tiles, src, options=copy_options(l2_cache_ctl=4))
                     mem_copy(dst, tiles)
@@ -605,7 +641,7 @@ def _compile(local: bool, sharded: bool, wide: bool, pause: int):
         window: Tensor,
         rid: dt.uint64,
     ):
-        _r28_markov_sync[32](x, w1, w2, meta, noise, cache, stride0, stride1, out, embeds, red, window, rid)
+        _r28_markov_sync[num_aic](x, w1, w2, meta, noise, cache, stride0, stride1, out, embeds, red, window, rid)
 
     return d.compile(
         launch_fast,
@@ -827,8 +863,9 @@ def run_tp8_dspark_markov_chain(
     dest = draft_tokens if wide or draft_tokens.dtype == torch.int32 else logits.new_empty(S, dtype=torch.int32)
     embeds = logits.new_empty((S, R))
     red = logits.new_empty((256,), dtype=torch.float32)
-    program = _compile(local, sharded, wide, ubmem_ctx.config.poll_pause_cycles)
-    ubmem_ctx.prepare_launch(logits, aic=32)
+    grid = stream_grid(torch.npu.current_stream())
+    program = _compile(local, sharded, wide, ubmem_ctx.config.poll_pause_cycles, grid)
+    ubmem_ctx.prepare_launch(logits, aic=grid.num_aic, aiv=grid.num_aiv)
     program(
         logits,
         w1,

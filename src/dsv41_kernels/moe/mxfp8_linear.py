@@ -1,16 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 """Six-row MXFP8 draft projection and context linear."""
 
-from functools import cache
-
 import torch
 
+from .._internal.core_grid import CoreGrid, stream_grid
+from .._internal.programs import device_program
 from .._internal.sync_contract import STANDALONE_MXFP8_CONTEXT_READY
 
 
-@cache
 def compile_mxfp8_linear(width):
-    """Use 60 AIVs for either projection and overlap context weights on 32 AICs."""
+    return _compile_mxfp8_linear(width, stream_grid(torch.npu.current_stream()))
+
+
+@device_program
+def _compile_mxfp8_linear(width: int, grid: CoreGrid):
+    """Keep the 60 logical quantization stripes independent of the resident grid."""
     step = 640
     import cannbotdsl as d
     from cannbotdsl import (
@@ -39,7 +43,8 @@ def compile_mxfp8_linear(width):
     from cannbotdsl.ring_buffer import RingBuffer
     from cannbotdsl.tensor import from_tensor, make_layout, tile_slice
 
-    K, N, m, col, scale = 5120, 1536, 6, 48, 160
+    K, N, m, col, scale = 5120, 1536, 6, grid.context_columns, 160
+    blocks, depth = grid.context_blocks, grid.context_l0b_depth
     tile = width // 10
     groups = tile // 32
     vf_iters = tile // 64
@@ -102,6 +107,7 @@ def compile_mxfp8_linear(width):
 
     @host
     def main(x, q, sf):
+        # Independent vector jobs, no rendezvous or persistent state.
         _quantize_main[60](x, q, sf)
 
     @kernel(schedmode=1)
@@ -113,17 +119,20 @@ def compile_mxfp8_linear(width):
             idx = block * 2 + dt.int64(sub)
             if idx < 60:
                 quantize(x, q, sf, idx)
+            if d.const_expr(2 * blocks < 60):
+                if idx + 2 * blocks < 60:
+                    quantize(x, q, sf, idx + 2 * blocks)
             vec_pipe_barrier(PIPE.ALL)
             ready.arrive(PIPE.MTE3)
         if is_aic():
-            # While the vector cores compute MX, transfer the full 48-column
+            # While the vector cores compute MX, transfer the full output
             # stripe from the original ND checkpoint view and organize it in L1.
             ax = Buffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((16, K)))
             sa = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((scale, 16)))
             bx = Buffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((col, K)))
             sb = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((scale, col)))
             aq = RingBuffer(MemLoc.L0A, dt.float8_e4m3fn, make_layout((16, step)), depth=2)
-            bq = RingBuffer(MemLoc.L0B, dt.float8_e4m3fn, make_layout((col, step)), depth=2)
+            bq = RingBuffer(MemLoc.L0B, dt.float8_e4m3fn, make_layout((col, step)), depth=depth)
             acc = Buffer(MemLoc.L0C, dt.float32, make_layout((16, col)))
             src = from_tensor(w, dt.float8_e4m3fn, make_layout((col, K)), offset=block * col * K, data_format="nd")
             mem_copy(bx, src, options=copy_options(l2_cache_ctl=4))
@@ -153,7 +162,7 @@ def compile_mxfp8_linear(width):
 
     @host
     def launch(x, q, sf, w, ws, y):
-        _context_linear[32](x, q, sf, w, ws, y)
+        _context_linear[blocks](x, q, sf, w, ws, y)
 
     S = d.TensorSpec
     if width == 15360:

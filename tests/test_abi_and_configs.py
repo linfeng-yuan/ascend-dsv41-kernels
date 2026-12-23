@@ -34,6 +34,8 @@ def test_abi_without_device(monkeypatch):
     ("name", "cube", "vector", "version", "quota", "eligible"),
     [
         ("Ascend950DT", 32, 64, "9.3.0", 64, True),
+        ("Ascend950DT", 36, 72, "9.3.0", 72, True),
+        ("Ascend950DT", 28, 56, "9.3.0", 56, False),
         ("Ascend950PR", 32, 64, "9.3.0", 64, False),
         ("Ascend950DT", 32, 64, "9.3.0", 40, False),
         ("Ascend950DT", 32, 64, "9.2.0", 64, False),
@@ -49,6 +51,8 @@ def test_capability_gate(monkeypatch, name, cube, vector, version, quota, eligib
         current_device=lambda: 0,
         get_device_properties=lambda _: props,
         get_device_name=lambda: name,
+        current_stream=lambda: object(),
+        get_stream_limit=lambda _: dict(cube_core_num=cube, vector_core_num=quota),
     )
     packages = {
         "torch": NS(npu=npu),
@@ -105,23 +109,24 @@ def test_invalid_compile_parameters():
 
 
 @pytest.mark.parametrize(("rows", "swa_only", "columns"), [(5, True, 256), (6, True, 128), (6, False, 640)])
-def test_fused_mla_workspace(monkeypatch, rows, swa_only, columns):
+@pytest.mark.parametrize("n", [28, 32, 36])
+def test_fused_mla_workspace(monkeypatch, rows, swa_only, columns, n):
     torch = pytest.importorskip("torch")
     from dsv41_kernels.attention import allocate_fused_mla_workspace, qsmla_n8
 
-    monkeypatch.setattr(qsmla_n8, "_get_cube_core_num", lambda _: 32)
+    monkeypatch.setattr(qsmla_n8, "_get_cube_core_num", lambda _: n)
     metadata = torch.empty((1024,), dtype=torch.int32)
     workspace, addresses = allocate_fused_mla_workspace(metadata, num_tokens=rows, swa_only=swa_only)
-    assert workspace.shape == (32 * 2 * (16 * 512 + 2 * 16) * 4,)
-    assert addresses.shape == ((rows + 32) * columns * 4,)
+    assert workspace.shape == (n * 2 * (16 * 512 + 2 * 16) * 4,)
+    assert addresses.shape == ((rows + n) * columns * 4,)
     assert workspace.dtype == addresses.dtype == torch.uint8
     assert workspace.is_contiguous() and addresses.is_contiguous()
     assert workspace.device == addresses.device == metadata.device
     assert addresses.data_ptr() == workspace.data_ptr() + workspace.numel()
     with pytest.raises(ValueError, match="five SWA-only rows or six rows"):
         allocate_fused_mla_workspace(metadata, num_tokens=5, swa_only=False)
-    monkeypatch.setattr(qsmla_n8, "_get_cube_core_num", lambda _: 30)
-    with pytest.raises(ValueError, match="32 Cube cores"):
+    monkeypatch.setattr(qsmla_n8, "_get_cube_core_num", lambda _: 27)
+    with pytest.raises(ValueError, match="Unsupported MIX grid"):
         allocate_fused_mla_workspace(metadata, num_tokens=rows, swa_only=swa_only)
 
 
@@ -153,6 +158,12 @@ def test_qkv_ring4_consumer_launch(monkeypatch, stride, position_type):
         builds.append((args, kwargs))
         return lambda *tensors: launches.append(tensors)
 
+    # This test passes CPU tensors into a mocked launcher. Supply its stream
+    # quota without asking the real runtime to initialize an NPU.
+    limits = {"cube_core_num": 32, "vector_core_num": 64}
+    monkeypatch.setattr(
+        torch, "npu", NS(current_stream=lambda: None, get_stream_limit=lambda stream: limits), raising=False
+    )
     monkeypatch.setattr(source_consumer, "compile_source_consumer", compile_consumer)
     x_fp8 = torch.empty((6, 5120), dtype=torch.float8_e4m3fn)
     q_out = torch.empty((6, 4096), dtype=torch.bfloat16)
@@ -313,7 +324,8 @@ def test_public_collective_eligibility(monkeypatch):
     ctx = object.__new__(UbMemWindowContext)
     ctx._closed = False
     ctx._device = device
-    ctx._platform_info = lambda: quota
+    ctx._gather_blocks = 64
+    ctx._platform_info = lambda: vars(quota)
     ctx.config = UbMemConfig()
     tensor = NS(device=device, dtype=torch.bfloat16, ndim=2, shape=(6, 640), is_contiguous=lambda: True)
     tensor.numel = lambda: tensor.shape[0] * tensor.shape[1]
@@ -328,6 +340,10 @@ def test_public_collective_eligibility(monkeypatch):
         ctx.config = UbMemConfig(enable_large_ag_2d=False)
         assert not ctx.can_all_gather(tensor, 1)
         ctx.config = UbMemConfig()
+        quota.vector_core_num = 56
+        assert not ctx.can_all_gather(tensor, 1)
+        ctx._gather_blocks = 56
+        assert ctx.can_all_gather(tensor, 1)
         quota.vector_core_num = 40
         assert not ctx.can_all_gather(tensor, 1)
         tensor.shape = (6, 640)
