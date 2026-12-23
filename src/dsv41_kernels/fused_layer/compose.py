@@ -5,7 +5,7 @@ from dataclasses import fields
 from functools import cache
 from typing import TYPE_CHECKING
 
-from .._internal.sync_contract import W4B_DOWN_AIC2VEC, W4B_P8_SYNC
+from .._internal.sync_contract import MLA_POST_O_FENCE, W4B_DOWN_AIC2VEC, W4B_P8_SYNC
 from .spec import (
     BackEndKind,
     ConsumerShortFrontBundle,
@@ -407,8 +407,8 @@ def compile_fused_decode_layer(spec: FusedLayerSpec):
                 address,
             )
             if is_aiv():
-                vec_sync_block_arrive(PIPE.MTE3, 14, mode=0)
-                vec_sync_block_wait(PIPE.S, 14, mode=0)
+                vec_sync_block_arrive(PIPE.MTE3, MLA_POST_O_FENCE, mode=0)
+                vec_sync_block_wait(PIPE.S, MLA_POST_O_FENCE, mode=0)
             cube_sync_all()
             vec_sync_all()
             onchip_rewind(reset_sync_id=False)

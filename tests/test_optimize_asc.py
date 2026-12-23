@@ -1,4 +1,4 @@
-﻿"""Unit tests for the standalone AscendC C++ microarchitecture optimizer (ascendc/optimize_asc.py)."""
+"""Unit tests for the standalone AscendC C++ microarchitecture optimizer (ascendc/optimize_asc.py)."""
 
 from __future__ import annotations
 

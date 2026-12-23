@@ -1,4 +1,4 @@
-﻿# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: Apache-2.0
 """CPU bit-exact verification for 8-rank in-place QLI-CP8 (L2/8/14 C2 + L20 C1)."""
 
 from __future__ import annotations

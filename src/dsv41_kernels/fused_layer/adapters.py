@@ -896,6 +896,7 @@ def launch_fused_decode_group(
         c1_is_out = x.new_empty((rows, 128), dtype=torch.uint8)
         c1_iw_out = x.new_empty((rows, 32), dtype=torch.float32)
         c1_scores = x.new_empty((rows, 32768), dtype=torch.uint16)
+        c1_gather = x.new_empty((rows * 128, 8704), dtype=torch.uint8)
         c1_qk_gm = x.new_empty((2, 32, 64, 128), dtype=torch.bfloat16)
         call_args.extend(
             (
@@ -911,6 +912,7 @@ def launch_fused_decode_group(
                 consumer_context.candidates.view(rows, 2048),
                 consumer_context.counts,
                 c1_scores,
+                c1_gather,
                 c1_qk_gm,
             )
         )
@@ -945,7 +947,7 @@ def bind_c1_consumer_context(
             or cache[0].ndim < 2
             or cache[0].stride(0) != cache[1].stride(0)
             or read.block_table.ndim != 2
-            or read.block_table.shape[1] > 256
+            or read.block_table.shape[1] > 8208
             or (head_cu is not None and read.query_start_loc.data_ptr() != head_cu.data_ptr())
         ):
             return None

@@ -16,7 +16,7 @@ from functools import cache
 
 from .._internal.ascendc import program
 from .._internal.core_grid import TRACK_F_GRID, CoreGrid, stream_grid
-from .._internal.sync_contract import GROUP_NEXT_QKV, MLA_FRONT_ARRIVE, W4B_P8_SYNC
+from .._internal.sync_contract import GROUP_NEXT_QKV, MLA_FRONT_ARRIVE, MLA_POST_O_FENCE, W4B_P8_SYNC
 from .spec import BackEndKind, FrontEndKind, FusedLayerSpec
 
 # Per-layer GM int64 descriptor table columns (34 pointers per layer = 272 B/layer).
@@ -235,7 +235,7 @@ def _compile_group_dsl(group_spec: FusedGroupSpec):
     w4b_tail = build_w4b_stage(spec, boundary_moe=True) if tail_boundary_moe else None
 
     qkv_unified_pre = reindex_body = write_short_indices = None
-    c1_specs = (None,) * 13
+    c1_specs = (None,) * 14
     if inline_c1:
         from ..attention.qkv_prelude import compile_qkv_prelude
         from ..attention.source_consumer import _write_short_indices_body, compile_source_consumer
@@ -276,6 +276,7 @@ def _compile_group_dsl(group_spec: FusedGroupSpec):
             r_specs[9],
             r_specs[10],
             r_specs[11],
+            TensorSpec((rows * 128, 8704), dt.uint8),
             TensorSpec((2, 32, 64, 128), dt.bfloat16),
         )
 
@@ -315,7 +316,7 @@ def _compile_group_dsl(group_spec: FusedGroupSpec):
         p_q_quant, p_q_scale, p_q_norm, p_query, p_gap, p_q_eps, p_kv_eps,
         desc_gm, n_layers,
         head_res_in_ptr, res_ping_ptr, res_pong_ptr, out_res_ptr, head_query_ptr, p_query_ptr,
-        c1_w_part, c1_iq_out, c1_is_out, c1_iw_out, c1_k, c1_ks, c1_table, c1_pos, c1_used, c1_cand, c1_counts, c1_scores, c1_qk_gm,
+        c1_w_part, c1_iq_out, c1_is_out, c1_iw_out, c1_k, c1_ks, c1_table, c1_pos, c1_used, c1_cand, c1_counts, c1_scores, c1_gather, c1_qk_gm,
     ):
         ori_addr = dt.int64(desc_gm[layer, DESC_ORI])
         ori_stride_l = dt.int64(desc_gm[layer, DESC_ORI_STRIDE])
@@ -394,6 +395,7 @@ def _compile_group_dsl(group_spec: FusedGroupSpec):
                         c1_scores,
                         cmp_idx.view(6, 512),
                         cmp_lengths.view(6),
+                        c1_gather,
                         c1_qk_gm,
                     )
                 global_sync_all()
@@ -552,8 +554,8 @@ def _compile_group_dsl(group_spec: FusedGroupSpec):
             address,
         )
         if is_aiv():
-            vec_sync_block_arrive(PIPE.MTE3, 14, mode=0)
-            vec_sync_block_wait(PIPE.S, 14, mode=0)
+            vec_sync_block_arrive(PIPE.MTE3, MLA_POST_O_FENCE, mode=0)
+            vec_sync_block_wait(PIPE.S, MLA_POST_O_FENCE, mode=0)
         cube_sync_all()
         vec_sync_all()
         onchip_rewind(reset_sync_id=False)
@@ -681,7 +683,7 @@ def _compile_group_dsl(group_spec: FusedGroupSpec):
         out_res_ptr: dt.int64, head_query_ptr: dt.int64, p_query_ptr: dt.int64,
         c1_w_part: Tensor = None, c1_iq_out: Tensor = None, c1_is_out: Tensor = None, c1_iw_out: Tensor = None,
         c1_k: Tensor = None, c1_ks: Tensor = None, c1_table: Tensor = None, c1_pos: Tensor = None,
-        c1_used: Tensor = None, c1_cand: Tensor = None, c1_counts: Tensor = None, c1_scores: Tensor = None, c1_qk_gm: Tensor = None,
+        c1_used: Tensor = None, c1_cand: Tensor = None, c1_counts: Tensor = None, c1_scores: Tensor = None, c1_gather: Tensor = None, c1_qk_gm: Tensor = None,
     ):
         core = dt.int64(get_block_idx())
         s_next_qkv = BlockSync("all_vec_to_cube", flag_id=GROUP_NEXT_QKV)
@@ -725,7 +727,7 @@ def _compile_group_dsl(group_spec: FusedGroupSpec):
                 p_q_quant, p_q_scale, p_q_norm, p_query, p_gap, p_q_eps, p_kv_eps,
                 desc_gm, n_layers,
                 head_res_in_ptr, res_ping_ptr, res_pong_ptr, out_res_ptr, head_query_ptr, p_query_ptr,
-                c1_w_part, c1_iq_out, c1_is_out, c1_iw_out, c1_k, c1_ks, c1_table, c1_pos, c1_used, c1_cand, c1_counts, c1_scores, c1_qk_gm,
+                c1_w_part, c1_iq_out, c1_is_out, c1_iw_out, c1_k, c1_ks, c1_table, c1_pos, c1_used, c1_cand, c1_counts, c1_scores, c1_gather, c1_qk_gm,
             )
 
     @host
@@ -751,7 +753,7 @@ def _compile_group_dsl(group_spec: FusedGroupSpec):
         out_res_ptr: dt.int64, head_query_ptr: dt.int64, p_query_ptr: dt.int64,
         c1_w_part: Tensor = None, c1_iq_out: Tensor = None, c1_is_out: Tensor = None, c1_iw_out: Tensor = None,
         c1_k: Tensor = None, c1_ks: Tensor = None, c1_table: Tensor = None, c1_pos: Tensor = None,
-        c1_used: Tensor = None, c1_cand: Tensor = None, c1_counts: Tensor = None, c1_scores: Tensor = None, c1_qk_gm: Tensor = None,
+        c1_used: Tensor = None, c1_cand: Tensor = None, c1_counts: Tensor = None, c1_scores: Tensor = None, c1_gather: Tensor = None, c1_qk_gm: Tensor = None,
     ):
         decode_group_kernel[resident_aic](
             o_gm, cos_gm, sin_gm, xf, xs, mid, mf, ms, win, rank,
@@ -765,7 +767,7 @@ def _compile_group_dsl(group_spec: FusedGroupSpec):
             p_q_quant, p_q_scale, p_q_norm, p_query, p_gap, p_q_eps, p_kv_eps,
             desc_gm, n_layers,
             head_res_in_ptr, res_ping_ptr, res_pong_ptr, out_res_ptr, head_query_ptr, p_query_ptr,
-            c1_w_part, c1_iq_out, c1_is_out, c1_iw_out, c1_k, c1_ks, c1_table, c1_pos, c1_used, c1_cand, c1_counts, c1_scores, c1_qk_gm,
+            c1_w_part, c1_iq_out, c1_is_out, c1_iw_out, c1_k, c1_ks, c1_table, c1_pos, c1_used, c1_cand, c1_counts, c1_scores, c1_gather, c1_qk_gm,
         )
 
     compile_specs = (

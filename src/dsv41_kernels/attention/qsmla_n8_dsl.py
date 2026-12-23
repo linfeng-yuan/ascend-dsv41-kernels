@@ -43,6 +43,8 @@ from cannbotdsl.lang.constexpr import const_expr, range_constexpr
 from cannbotdsl.lang.jit import jit
 from cannbotdsl.lang.kernel import kernel
 from cannbotdsl.lang.vf import vf
+
+from .._internal.sync_contract import MLA_FD_REDUCE_FENCE
 from cannbotdsl.ops import reg as rr
 from cannbotdsl.ops.arch import get_block_idx, get_subblock_dim, get_subblock_id
 from cannbotdsl.ops.cube import set_mmad_direction
@@ -1306,8 +1308,8 @@ class MqsmlaN8M16Kernel:
         if const_expr(self._is_decode):
             if _i64(metadata_gm, FD_USED_VEC_NUM_WORD) != 0:
                 if is_aiv():
-                    vec_sync_block_arrive(PIPE.MTE3, 12, mode=0)
-                    vec_sync_block_wait(PIPE.S, 12, mode=0)
+                    vec_sync_block_arrive(PIPE.MTE3, MLA_FD_REDUCE_FENCE, mode=0)
+                    vec_sync_block_wait(PIPE.S, MLA_FD_REDUCE_FENCE, mode=0)
                 cube_sync_all()
                 vec_sync_all()
                 onchip_rewind(reset_sync_id=False)

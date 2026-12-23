@@ -36,7 +36,12 @@ except ImportError:
             if cubes >= g.num_aic and vectors >= g.num_aiv:
                 return g
         raise RuntimeError(f"Insufficient MIX stream quota {cubes}/{vectors}")
-from .._internal.sync_contract import FLAG_5, FLAG_6, FLAG_7, FLAG_8
+from .._internal.sync_contract import (
+    QLI_CP8_ARRIVE_READY,
+    QLI_CP8_DONE_READY,
+    QLI_CP8_PUB_READY,
+    QLI_CP8_SCORE_READY,
+)
 from ..comm.config import (
     ARRIVE_OFFSET,
     CACHE_LINE_BYTES,
@@ -57,23 +62,26 @@ CANDIDATE_BLOCK_SIZE = 8
 TILE_KEYS = 128
 TILE_BLOCKS = TILE_KEYS // CANDIDATE_BLOCK_SIZE  # 16
 
-MAX_LOCAL_TOKENS = 16896
-MAX_LOCAL_BLOCKS = MAX_LOCAL_TOKENS // CANDIDATE_BLOCK_SIZE  # 2048
+CHUNK_TOKENS = 16384
+MAX_LOCAL_TOKENS = 131072
+MAX_LOCAL_BLOCKS = 16640
 MAX_MERGED_TOKENS = WORLD_SIZE * TOKEN_TOPK  # 4096
-MAX_MERGED_BLOCKS = 16896
+MAX_MERGED_BLOCKS = 16640
 
 DEFAULT_C2_CP8_THRESHOLD = 4096
 DEFAULT_C1_CP8_THRESHOLD = 4096
 
 TOKEN_KEYS_BYTES = TOKEN_TOPK * 2  # 1024 B
-TOKEN_OFFS_BYTES = TOKEN_TOPK * 2  # 1024 B
-TOKEN_ROW_BYTES = TOKEN_KEYS_BYTES + TOKEN_OFFS_BYTES  # 2048 B
-BLOCK_ROW_MAX_BYTES = MAX_LOCAL_BLOCKS * 2  # 4096 B
+TOKEN_OFFS_BYTES = TOKEN_TOPK * 4  # 2048 B (int32 local offsets up to 131,072)
+TOKEN_ROW_BYTES = TOKEN_KEYS_BYTES + TOKEN_OFFS_BYTES  # 3072 B
+BLOCK_KEYS_BYTES = CANDIDATE_TOPK_BLOCKS * 2  # 4096 B
+BLOCK_OFFS_BYTES = CANDIDATE_TOPK_BLOCKS * 2  # 4096 B
+BLOCK_ROW_MAX_BYTES = BLOCK_KEYS_BYTES + BLOCK_OFFS_BYTES  # 8192 B (fits 6x8KB=48KB << 512KB SLOT_BYTES)
 
-_SYNC_SCORE_READY = FLAG_5
-_SYNC_PUB_READY = FLAG_6
-_SYNC_ARRIVE_READY = FLAG_7
-_SYNC_DONE_READY = FLAG_8
+_SYNC_SCORE_READY = QLI_CP8_SCORE_READY
+_SYNC_PUB_READY = QLI_CP8_PUB_READY
+_SYNC_ARRIVE_READY = QLI_CP8_ARRIVE_READY
+_SYNC_DONE_READY = QLI_CP8_DONE_READY
 
 _CACHE_NOTALLOC_KEEP = 4
 _DMA_EVENT_ID = 5
@@ -246,7 +254,7 @@ def reference_qli_cp8_simulate(
     num_tiles = (size + TILE_KEYS - 1) // TILE_KEYS
 
     peer_tok_keys = torch.zeros((world_size, rows, TOKEN_TOPK), dtype=torch.uint16)
-    peer_tok_offs = torch.full((world_size, rows, TOKEN_TOPK), 0xFFFF, dtype=torch.uint16)
+    peer_tok_offs = torch.full((world_size, rows, TOKEN_TOPK), -1, dtype=torch.int32)
     max_rank_blks = ((num_tiles + world_size - 1) // world_size) * TILE_BLOCKS
     peer_blk_scores = torch.zeros((world_size, rows, max_rank_blks), dtype=torch.uint16) if candidate_source else None
 
@@ -264,7 +272,7 @@ def reference_qli_cp8_simulate(
             lidx, lkeys, lcnt = _exact_topk_order_keys(local_slice, local_valid, TOKEN_TOPK)
             if lcnt > 0:
                 peer_tok_keys[rank, r, :lcnt] = lkeys[:lcnt]
-                peer_tok_offs[rank, r, :lcnt] = lidx[:lcnt].to(torch.uint16)
+                peer_tok_offs[rank, r, :lcnt] = lidx[:lcnt].to(torch.int32)
             if candidate_source:
                 local_blks = (t_end - t_start) * TILE_BLOCKS
                 blk_max = local_slice.view(local_blks, CANDIDATE_BLOCK_SIZE).to(torch.int32).max(dim=1).values.to(torch.uint16)
@@ -279,7 +287,7 @@ def reference_qli_cp8_simulate(
         eff = effective_row_limit(r, int(positions[r].item()), size, live, res, ratio)
         merged_keys = peer_tok_keys[:, r, :].reshape(-1)
         merged_offs = peer_tok_offs[:, r, :].reshape(-1)
-        valid_positions = torch.nonzero(merged_offs != 0xFFFF, as_tuple=False).squeeze(-1)
+        valid_positions = torch.nonzero(merged_offs >= 0, as_tuple=False).squeeze(-1)
         n_valid = valid_positions.numel()
         if n_valid <= TOKEN_TOPK:
             chosen_pos, cnt = valid_positions, n_valid
@@ -347,8 +355,8 @@ def compile_qli_cp8(
 
     if cp8_threshold is None:
         cp8_threshold = DEFAULT_C2_CP8_THRESHOLD if ratio == 2 else DEFAULT_C1_CP8_THRESHOLD
-    if cp8_enabled and not (1024 <= cp8_threshold <= MAX_LOCAL_TOKENS - 256):
-        raise ValueError(f"cp8_threshold must be in [1024, {MAX_LOCAL_TOKENS - 256}], got {cp8_threshold}")
+    if cp8_enabled and not (1024 <= cp8_threshold <= CHUNK_TOKENS - 256):
+        raise ValueError(f"cp8_threshold must be in [1024, {CHUNK_TOKENS - 256}], got {cp8_threshold}")
     if ubmem_payload_bytes(rows, candidate_source) > SLOT_BYTES:
         raise ValueError("Per-rank UB-Mem payload exceeds shared SLOT_BYTES")
 
@@ -534,25 +542,19 @@ def compile_qli_cp8(
         flags: Tensor,
         sorted_out: Tensor,
     ):
-        """Zero-scalar-stall exact Top-K sorted strictly ascending via UB flag compaction."""
+        """Zero-scalar-stall pure-SIMD exact Top-K sorted strictly ascending via UB flag compaction."""
         _rank_fast(keys, padded_len, topk_k, tmp)
         with vf(mode="simd"):
             m16 = reg.full_mask(elem_bits=16)
             zero16 = reg.vdups(0, dt.uint16, mask=m16)
+            ones16 = reg.vdups(1, dt.uint16, mask=m16)
             for i in range(padded_len // 128):
                 reg.vstore(flags, i * 128, zero16, m16)
             reg.vmem_bar("vst_vld")
-        if d.const_expr(topk_k == 512):
-            with vf(mode="simt", thread=512):
-                tid = dt.int32(d.simt.thread_idx()[0])
-                flags[dt.int32(tmp[tid])] = dt.uint16(1)
-        else:
-            with vf(mode="simt", thread=512):
-                tid = dt.int32(d.simt.thread_idx()[0])
-                for s in d.range_constexpr(topk_k // 512):
-                    flags[dt.int32(tmp[s * 512 + tid])] = dt.uint16(1)
-        with vf(mode="simd"):
-            m16 = reg.full_mask(elem_bits=16)
+            for j in d.range_constexpr(topk_k // 128):
+                ix16 = reg.vload(tmp, j * 128)
+                reg.vscatter(flags, ones16, ix16, mask=m16)
+            reg.vmem_bar("vst_vld")
             u = reg.vsqueeze_and_storeunalign_init(sorted_out)
             for i in range(padded_len // 128):
                 fl = reg.vload(flags, i * 128)
@@ -826,11 +828,11 @@ def compile_qli_cp8(
                             reg.vstore_first(tot_ub, 0, reg.vdups(eff, dt.int32, mask=fm))
                             reg.vmem_bar("vst_vld")
                     else:
-                        keys_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((MAX_LOCAL_TOKENS,)))
-                        tmp_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((MAX_LOCAL_TOKENS,)))
-                        flags_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((MAX_LOCAL_TOKENS,)))
+                        keys_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((CHUNK_TOKENS,)))
+                        tmp_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((CHUNK_TOKENS,)))
+                        flags_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((CHUNK_TOKENS,)))
                         win_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((TOKEN_TOPK,)))
-                        key_row = from_tensor(keys_ub, dt.uint16, make_layout((1, MAX_LOCAL_TOKENS)))
+                        key_row = from_tensor(keys_ub, dt.uint16, make_layout((1, CHUNK_TOKENS)))
                         mem_copy(key_row[0:1, 0:n_local], local_scores[row : row + 1, 0:n_local])
                         vec_pipe_barrier(PIPE.ALL)
                         if padded_n > n_local:
@@ -931,15 +933,17 @@ def compile_qli_cp8(
                             eff = max(dt.int32(0), min(dt.int32(pos[row]) + 1, r_seen))
                     local_valid = max(dt.int32(0), min(eff - tok_base, n_local))
                     pub_keys = Buffer(MemLoc.UB, dt.uint16, make_layout((TOKEN_TOPK,)))
-                    pub_offs = Buffer(MemLoc.UB, dt.uint16, make_layout((TOKEN_TOPK,)))
+                    pub_offs = Buffer(MemLoc.UB, dt.int32, make_layout((TOKEN_TOPK,)))
                     if local_valid <= dt.int32(0):
                         with vf(mode="simd"):
                             m16 = reg.full_mask(elem_bits=16)
+                            fm = reg.full_mask()
                             zero16 = reg.vdups(0, dt.uint16, mask=m16)
-                            full16 = reg.vdups(65535, dt.uint16, mask=m16)
+                            neg1 = reg.vdups(-1, dt.int32, mask=fm)
                             for i in d.range_constexpr(TOKEN_TOPK // 128):
                                 reg.vstore(pub_keys, i * 128, zero16, m16)
-                                reg.vstore(pub_offs, i * 128, full16, m16)
+                            for i in d.range_constexpr(TOKEN_TOPK // 64):
+                                reg.vstore(pub_offs, i * 64, neg1, fm)
                             reg.vmem_bar("vst_vld")
                     elif local_valid <= dt.int32(TOKEN_TOPK):
                         keys_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((TOKEN_TOPK,)))
@@ -949,20 +953,25 @@ def compile_qli_cp8(
                         vec_pipe_barrier(PIPE.ALL)
                         with vf(mode="simd"):
                             m16 = reg.full_mask(elem_bits=16)
+                            fm = reg.full_mask()
                             zero16 = reg.vdups(0, dt.uint16, mask=m16)
-                            full16 = reg.vdups(65535, dt.uint16, mask=m16)
+                            neg1 = reg.vdups(-1, dt.int32, mask=fm)
                             for i in d.range_constexpr(TOKEN_TOPK // 128):
-                                col = reg.varange(i * 128, dt.uint16)
-                                is_v = reg.vlts(col, dt.uint16(local_valid), mask=m16)
+                                col16 = reg.varange(i * 128, dt.uint16)
+                                is_v16 = reg.vlts(col16, dt.uint16(local_valid), mask=m16)
                                 kv = reg.vload(keys_ub, i * 128)
-                                reg.vstore(pub_keys, i * 128, reg.vselect(kv, zero16, cond_mask=is_v), m16)
-                                reg.vstore(pub_offs, i * 128, reg.vselect(col, full16, cond_mask=is_v), m16)
+                                reg.vstore(pub_keys, i * 128, reg.vselect(kv, zero16, cond_mask=is_v16), m16)
+                            for i in d.range_constexpr(TOKEN_TOPK // 64):
+                                col32 = reg.varange(i * 64, dt.int32)
+                                is_v32 = reg.vlts(col32, local_valid, mask=fm)
+                                reg.vstore(pub_offs, i * 64, reg.vselect(col32, neg1, cond_mask=is_v32), fm)
                             reg.vmem_bar("vst_vld")
-                    else:
-                        keys_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((MAX_LOCAL_TOKENS,)))
-                        tmp_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((MAX_LOCAL_TOKENS,)))
-                        flags_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((MAX_LOCAL_TOKENS,)))
-                        krow = from_tensor(keys_ub, dt.uint16, make_layout((1, MAX_LOCAL_TOKENS)))
+                    elif n_local <= dt.int32(CHUNK_TOKENS):
+                        keys_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((CHUNK_TOKENS,)))
+                        tmp_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((CHUNK_TOKENS,)))
+                        flags_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((CHUNK_TOKENS,)))
+                        win16_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((TOKEN_TOPK,)))
+                        krow = from_tensor(keys_ub, dt.uint16, make_layout((1, CHUNK_TOKENS)))
                         mem_copy(krow[0:1, 0:n_local], local_scores[row : row + 1, 0:n_local])
                         vec_pipe_barrier(PIPE.ALL)
                         if padded_n > n_local:
@@ -970,38 +979,196 @@ def compile_qli_cp8(
                                 m16 = reg.full_mask(elem_bits=16)
                                 reg.vstore(keys_ub, n_local, reg.vdups(0, dt.uint16, mask=m16), m16)
                                 reg.vmem_bar("vst_vld")
-                        _rank_and_sort_fast(keys_ub, padded_n, TOKEN_TOPK, tmp_ub, flags_ub, pub_offs)
+                        _rank_and_sort_fast(keys_ub, padded_n, TOKEN_TOPK, tmp_ub, flags_ub, win16_ub)
                         with vf(mode="simt", thread=TOKEN_TOPK):
                             tid = dt.int32(d.simt.thread_idx()[0])
-                            pub_keys[tid] = keys_ub[dt.int32(pub_offs[tid])]
+                            idx_val = dt.int32(win16_ub[tid])
+                            pub_keys[tid] = keys_ub[idx_val]
+                            pub_offs[tid] = idx_val
                         vec_pipe_barrier(PIPE.ALL)
+                    else:
+                        # Streaming 1M path: 16K-token chunks merged online into Top-512 in UB
+                        keys_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((CHUNK_TOKENS,)))
+                        tmp_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((CHUNK_TOKENS,)))
+                        flags_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((CHUNK_TOKENS,)))
+                        win16_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((TOKEN_TOPK,)))
+                        mk_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((2 * TOKEN_TOPK,)))
+                        mo_ub = Buffer(MemLoc.UB, dt.int32, make_layout((2 * TOKEN_TOPK,)))
+                        mwin_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((TOKEN_TOPK,)))
+                        krow = from_tensor(keys_ub, dt.uint16, make_layout((1, CHUNK_TOKENS)))
+                        # Chunk 0 (16,384 tokens)
+                        mem_copy(krow[0:1, 0:CHUNK_TOKENS], local_scores[row : row + 1, 0:CHUNK_TOKENS])
+                        vec_pipe_barrier(PIPE.ALL)
+                        _rank_and_sort_fast(keys_ub, dt.int32(CHUNK_TOKENS), TOKEN_TOPK, tmp_ub, flags_ub, win16_ub)
+                        with vf(mode="simd"):
+                            m16 = reg.full_mask(elem_bits=16)
+                            fm = reg.full_mask()
+                            for j in d.range_constexpr(TOKEN_TOPK // 128):
+                                ix16 = reg.vload(win16_ub, j * 128)
+                                reg.vstore(pub_keys, j * 128, reg.vgather(keys_ub, ix16, mask=m16), m16)
+                            for i in d.range_constexpr(TOKEN_TOPK // 64):
+                                ix32 = reg.vreinterpret_lanes(
+                                    reg.vload_unpack(win16_ub, i * 64, unpack_mode=reg.UnpackMode.B16_TO_B32), dt.int32
+                                )
+                                reg.vstore(pub_offs, i * 64, ix32, fm)
+                            reg.vmem_bar("vst_vld")
+                        # Subsequent 16K chunks up to n_local (<= 131,072 => at most 7 extra chunks)
+                        for c_off in d.range(CHUNK_TOKENS, n_local, CHUNK_TOKENS):
+                            if c_off < local_valid:
+                                c_len = min(dt.int32(CHUNK_TOKENS), n_local - c_off)
+                                c_pad = ((c_len + 255) // 256) * 256
+                                mem_copy(krow[0:1, 0:c_len], local_scores[row : row + 1, c_off : c_off + c_len])
+                                vec_pipe_barrier(PIPE.ALL)
+                                if c_pad > c_len:
+                                    with vf(mode="simd"):
+                                        m16 = reg.full_mask(elem_bits=16)
+                                        reg.vstore(keys_ub, c_len, reg.vdups(0, dt.uint16, mask=m16), m16)
+                                        reg.vmem_bar("vst_vld")
+                                if c_len <= dt.int32(TOKEN_TOPK):
+                                    with vf(mode="simd"):
+                                        m16 = reg.full_mask(elem_bits=16)
+                                        fm = reg.full_mask()
+                                        zero16 = reg.vdups(0, dt.uint16, mask=m16)
+                                        neg1 = reg.vdups(-1, dt.int32, mask=fm)
+                                        for j in d.range_constexpr(TOKEN_TOPK // 128):
+                                            reg.vstore(mk_ub, j * 128, reg.vload(pub_keys, j * 128), m16)
+                                            col16 = reg.varange(j * 128, dt.uint16)
+                                            kv = reg.vload(keys_ub, j * 128)
+                                            reg.vstore(
+                                                mk_ub,
+                                                TOKEN_TOPK + j * 128,
+                                                reg.vselect(kv, zero16, cond_mask=reg.vlts(col16, dt.uint16(c_len), mask=m16)),
+                                                m16,
+                                            )
+                                        for i in d.range_constexpr(TOKEN_TOPK // 64):
+                                            reg.vstore(mo_ub, i * 64, reg.vload(pub_offs, i * 64), fm)
+                                            col32 = reg.varange(i * 64, dt.int32)
+                                            reg.vstore(
+                                                mo_ub,
+                                                TOKEN_TOPK + i * 64,
+                                                reg.vselect(
+                                                    reg.vadds(col32, c_off, mask=fm),
+                                                    neg1,
+                                                    cond_mask=reg.vlts(col32, c_len, mask=fm),
+                                                ),
+                                                fm,
+                                            )
+                                        reg.vmem_bar("vst_vld")
+                                else:
+                                    _rank_and_sort_fast(keys_ub, c_pad, TOKEN_TOPK, tmp_ub, flags_ub, win16_ub)
+                                    with vf(mode="simd"):
+                                        m16 = reg.full_mask(elem_bits=16)
+                                        fm = reg.full_mask()
+                                        for j in d.range_constexpr(TOKEN_TOPK // 128):
+                                            reg.vstore(mk_ub, j * 128, reg.vload(pub_keys, j * 128), m16)
+                                            ix16 = reg.vload(win16_ub, j * 128)
+                                            reg.vstore(mk_ub, TOKEN_TOPK + j * 128, reg.vgather(keys_ub, ix16, mask=m16), m16)
+                                        for i in d.range_constexpr(TOKEN_TOPK // 64):
+                                            reg.vstore(mo_ub, i * 64, reg.vload(pub_offs, i * 64), fm)
+                                            ix32 = reg.vreinterpret_lanes(
+                                                reg.vload_unpack(win16_ub, i * 64, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                                dt.int32,
+                                            )
+                                            reg.vstore(mo_ub, TOKEN_TOPK + i * 64, reg.vadds(ix32, c_off, mask=fm), fm)
+                                        reg.vmem_bar("vst_vld")
+                                _rank_and_sort_fast(mk_ub, dt.int32(2 * TOKEN_TOPK), TOKEN_TOPK, tmp_ub, flags_ub, mwin_ub)
+                                with vf(mode="simd"):
+                                    m16 = reg.full_mask(elem_bits=16)
+                                    fm = reg.full_mask()
+                                    for j in d.range_constexpr(TOKEN_TOPK // 128):
+                                        wx16 = reg.vload(mwin_ub, j * 128)
+                                        reg.vstore(pub_keys, j * 128, reg.vgather(mk_ub, wx16, mask=m16), m16)
+                                    for i in d.range_constexpr(TOKEN_TOPK // 64):
+                                        wx32 = reg.vreinterpret_lanes(
+                                            reg.vload_unpack(mwin_ub, i * 64, unpack_mode=reg.UnpackMode.B16_TO_B32), dt.uint32
+                                        )
+                                        reg.vstore(pub_offs, i * 64, reg.vgather(mo_ub, wx32, mask=fm), fm)
+                                    reg.vmem_bar("vst_vld")
 
                     row_slot_off = slot_base + row * TOKEN_ROW_BYTES
                     dst_keys = from_tensor(window, dt.uint16, make_layout((TOKEN_TOPK,)), offset=row_slot_off)
                     dst_offs = from_tensor(
-                        window, dt.uint16, make_layout((TOKEN_TOPK,)), offset=row_slot_off + TOKEN_KEYS_BYTES
+                        window, dt.int32, make_layout((TOKEN_TOPK,)), offset=row_slot_off + TOKEN_KEYS_BYTES
                     )
                     mem_copy(dst_keys, pub_keys, options=copy_options(l2_cache_ctl=_CACHE_NOTALLOC_KEEP))
                     mem_copy(dst_offs, pub_offs, options=copy_options(l2_cache_ctl=_CACHE_NOTALLOC_KEEP))
                     vec_sync_pipe(PIPE.MTE3)
                 elif d.const_expr(candidate_source) and aiv_id < 2 * rows:
                     row = aiv_id - rows
+                    b_total = num_tiles * TILE_BLOCKS
                     b_local = local_tiles * TILE_BLOCKS
-                    b_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((1, MAX_LOCAL_BLOCKS)))
-                    mem_copy(b_ub[0:1, 0:b_local], local_block_scores[row : row + 1, 0:b_local])
-                    vec_pipe_barrier(PIPE.ALL)
-                    dst_blks = from_tensor(
-                        window,
-                        dt.uint16,
-                        make_layout((1, MAX_LOCAL_BLOCKS)),
-                        offset=slot_base + blk_slot_offset + row * BLOCK_ROW_MAX_BYTES,
-                    )
-                    mem_copy(
-                        dst_blks[0:1, 0:b_local],
-                        b_ub[0:1, 0:b_local],
-                        options=copy_options(l2_cache_ctl=_CACHE_NOTALLOC_KEEP),
-                    )
-                    vec_sync_pipe(PIPE.MTE3)
+                    if b_total <= dt.int32(16384):
+                        # Fast path (<=131K): direct raw block scores publish (0 extra overhead vs V2)
+                        b_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((1, CANDIDATE_TOPK_BLOCKS)))
+                        mem_copy(b_ub[0:1, 0:b_local], local_block_scores[row : row + 1, 0:b_local])
+                        vec_pipe_barrier(PIPE.ALL)
+                        dst_blks = from_tensor(
+                            window,
+                            dt.uint16,
+                            make_layout((1, CANDIDATE_TOPK_BLOCKS)),
+                            offset=slot_base + blk_slot_offset + row * BLOCK_ROW_MAX_BYTES,
+                        )
+                        mem_copy(
+                            dst_blks[0:1, 0:b_local],
+                            b_ub[0:1, 0:b_local],
+                            options=copy_options(l2_cache_ctl=_CACHE_NOTALLOC_KEEP),
+                        )
+                        vec_sync_pipe(PIPE.MTE3)
+                    else:
+                        # 1M path (>131K): local Top-2048 block reduction in single UB pass (b_local <= 16,384)
+                        eff = dt.int32(0)
+                        if row < live:
+                            eff = max(dt.int32(0), min(dt.int32(pos[row]) + 1, size - live + dt.int32(row) + 1))
+                        b_pad = ((b_local + 255) // 256) * 256
+                        b_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((MAX_LOCAL_BLOCKS,)))
+                        btmp_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((MAX_LOCAL_BLOCKS,)))
+                        bflg_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((MAX_LOCAL_BLOCKS,)))
+                        bkeys_pub = Buffer(MemLoc.UB, dt.uint16, make_layout((CANDIDATE_TOPK_BLOCKS,)))
+                        boffs_pub = Buffer(MemLoc.UB, dt.uint16, make_layout((CANDIDATE_TOPK_BLOCKS,)))
+                        b_row = from_tensor(b_ub, dt.uint16, make_layout((1, MAX_LOCAL_BLOCKS)))
+                        mem_copy(b_row[0:1, 0:b_local], local_block_scores[row : row + 1, 0:b_local])
+                        vec_pipe_barrier(PIPE.ALL)
+                        if b_pad > b_local:
+                            with vf(mode="simt", thread=256):
+                                tid = dt.int32(d.simt.thread_idx()[0])
+                                p_idx = b_local + tid
+                                if p_idx < b_pad:
+                                    b_ub[p_idx] = dt.uint16(0)
+                            vec_pipe_barrier(PIPE.ALL)
+                        if (eff % 8) != dt.int32(0):
+                            tail_blk = eff // 8
+                            b_rank_start = t_start * TILE_BLOCKS
+                            if tail_blk >= b_rank_start and tail_blk < b_rank_start + b_local:
+                                b_ub[tail_blk - b_rank_start] = dt.uint16(65535)
+                                vec_pipe_barrier(PIPE.ALL)
+                        if b_local <= dt.int32(CANDIDATE_TOPK_BLOCKS):
+                            with vf(mode="simt", thread=512):
+                                tid = dt.int32(d.simt.thread_idx()[0])
+                                for s in d.range_constexpr(CANDIDATE_TOPK_BLOCKS // 512):
+                                    bi = s * 512 + tid
+                                    if bi < b_local:
+                                        bkeys_pub[bi] = b_ub[bi]
+                                        boffs_pub[bi] = dt.uint16(bi)
+                                    else:
+                                        bkeys_pub[bi] = dt.uint16(0)
+                                        boffs_pub[bi] = dt.uint16(65535)
+                            vec_pipe_barrier(PIPE.ALL)
+                        else:
+                            _rank_and_sort_fast(b_ub, b_pad, CANDIDATE_TOPK_BLOCKS, btmp_ub, bflg_ub, boffs_pub)
+                            with vf(mode="simt", thread=512):
+                                tid = dt.int32(d.simt.thread_idx()[0])
+                                for s in d.range_constexpr(CANDIDATE_TOPK_BLOCKS // 512):
+                                    bi = s * 512 + tid
+                                    bkeys_pub[bi] = b_ub[dt.int32(boffs_pub[bi])]
+                            vec_pipe_barrier(PIPE.ALL)
+                        blk_row_off = slot_base + blk_slot_offset + row * BLOCK_ROW_MAX_BYTES
+                        dst_bk = from_tensor(window, dt.uint16, make_layout((CANDIDATE_TOPK_BLOCKS,)), offset=blk_row_off)
+                        dst_bo = from_tensor(
+                            window, dt.uint16, make_layout((CANDIDATE_TOPK_BLOCKS,)), offset=blk_row_off + BLOCK_KEYS_BYTES
+                        )
+                        mem_copy(dst_bk, bkeys_pub, options=copy_options(l2_cache_ctl=_CACHE_NOTALLOC_KEEP))
+                        mem_copy(dst_bo, boffs_pub, options=copy_options(l2_cache_ctl=_CACHE_NOTALLOC_KEEP))
+                        vec_sync_pipe(PIPE.MTE3)
 
                 s_pub = BlockSync("all_vec_to_vec", flag_id=_SYNC_PUB_READY)
                 s_pub.arrive(PIPE.MTE3)
@@ -1057,9 +1224,9 @@ def compile_qli_cp8(
                         _dma_to_scalar()
 
                         m_keys = Buffer(MemLoc.UB, dt.uint16, make_layout((MAX_MERGED_TOKENS,)))
-                        m_offs = Buffer(MemLoc.UB, dt.uint16, make_layout((MAX_MERGED_TOKENS,)))
+                        m_offs = Buffer(MemLoc.UB, dt.int32, make_layout((MAX_MERGED_TOKENS,)))
                         m_keys_2d = from_tensor(m_keys, dt.uint16, make_layout((WORLD_SIZE, TOKEN_TOPK)))
-                        m_offs_2d = from_tensor(m_offs, dt.uint16, make_layout((WORLD_SIZE, TOKEN_TOPK)))
+                        m_offs_2d = from_tensor(m_offs, dt.int32, make_layout((WORLD_SIZE, TOKEN_TOPK)))
                         tmp_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((MAX_MERGED_TOKENS,)))
                         flg_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((MAX_MERGED_TOKENS,)))
                         win_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((TOKEN_TOPK,)))
@@ -1070,7 +1237,7 @@ def compile_qli_cp8(
                             p_addr = dt.int64(peers[peer]) + row_rel
                             src_k = make_tensor(make_pointer(dt.uint16, p_addr, MemLoc.GM), make_layout((1, TOKEN_TOPK)))
                             src_o = make_tensor(
-                                make_pointer(dt.uint16, p_addr + TOKEN_KEYS_BYTES, MemLoc.GM), make_layout((1, TOKEN_TOPK))
+                                make_pointer(dt.int32, p_addr + TOKEN_KEYS_BYTES, MemLoc.GM), make_layout((1, TOKEN_TOPK))
                             )
                             mem_copy(
                                 m_keys_2d[peer : peer + 1, 0:TOKEN_TOPK],
@@ -1090,7 +1257,7 @@ def compile_qli_cp8(
                             slot_pos = dt.int32(win_ub[tid])
                             p_id = slot_pos // TOKEN_TOPK
                             p_tok_start = ((num_tiles * p_id) // 8) * 128
-                            out_ub[0, tid] = p_tok_start + dt.int32(m_offs[slot_pos])
+                            out_ub[0, tid] = p_tok_start + m_offs[slot_pos]
                         cnt_ub[0] = dt.int32(TOKEN_TOPK)
                         vec_pipe_barrier(PIPE.ALL)
                     mem_copy(out[row : row + 1, 0:TOKEN_TOPK], out_ub)
@@ -1128,48 +1295,90 @@ def compile_qli_cp8(
                         _dma_to_scalar()
 
                         b_total = num_tiles * TILE_BLOCKS
-                        b_pad = ((b_total + 255) // 256) * 256
-                        mb_keys = Buffer(MemLoc.UB, dt.uint16, make_layout((MAX_MERGED_BLOCKS,)))
-                        btmp_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((MAX_MERGED_BLOCKS,)))
-                        bflg_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((MAX_MERGED_BLOCKS,)))
-                        bwin_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((CANDIDATE_TOPK_BLOCKS,)))
-
                         blk_rel = slot_base + blk_slot_offset + row * BLOCK_ROW_MAX_BYTES
-                        for step in d.range_constexpr(WORLD_SIZE):
-                            peer = (rank_i32 + step) % WORLD_SIZE
-                            p_ts = (num_tiles * peer) // 8
-                            p_te = (num_tiles * (peer + 1)) // 8
-                            b_start = p_ts * TILE_BLOCKS
-                            b_cnt = (p_te - p_ts) * TILE_BLOCKS
-                            p_addr = dt.int64(peers[peer]) + blk_rel
-                            src_b = _gm_view_u16(p_addr, MAX_LOCAL_BLOCKS)
-                            mem_copy(
-                                mb_keys[b_start : b_start + b_cnt],
-                                src_b[:b_cnt],
-                                options=copy_options(l2_cache_ctl=_CACHE_NOTALLOC_KEEP),
-                            )
-                        vec_pipe_barrier(PIPE.ALL)
-                        if b_pad > b_total:
-                            with vf(mode="simt", thread=256):
-                                tid = dt.int32(d.simt.thread_idx()[0])
-                                p_idx = b_total + tid
-                                if p_idx < b_pad:
-                                    mb_keys[p_idx] = dt.uint16(0)
-                            vec_pipe_barrier(PIPE.ALL)
-                        if (eff % 8) != dt.int32(0):
-                            mb_keys[eff // 8] = dt.uint16(65535)
-                            vec_pipe_barrier(PIPE.ALL)
-
-                        _rank_and_sort_fast(mb_keys, b_pad, CANDIDATE_TOPK_BLOCKS, btmp_ub, bflg_ub, bwin_ub)
-                        with vf(mode="simd"):
-                            fm = reg.full_mask()
-                            for i in d.range_constexpr(CANDIDATE_TOPK_BLOCKS // 64):
-                                b32 = reg.vreinterpret_lanes(
-                                    reg.vload_unpack(bwin_ub, i * 64, unpack_mode=reg.UnpackMode.B16_TO_B32), dt.int32
+                        if b_total <= dt.int32(16384):
+                            b_pad = ((b_total + 255) // 256) * 256
+                            mb_keys = Buffer(MemLoc.UB, dt.uint16, make_layout((MAX_MERGED_BLOCKS,)))
+                            btmp_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((MAX_MERGED_BLOCKS,)))
+                            bflg_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((MAX_MERGED_BLOCKS,)))
+                            bwin_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((CANDIDATE_TOPK_BLOCKS,)))
+                            for step in d.range_constexpr(WORLD_SIZE):
+                                peer = (rank_i32 + step) % WORLD_SIZE
+                                p_ts = (num_tiles * peer) // 8
+                                p_te = (num_tiles * (peer + 1)) // 8
+                                b_start = p_ts * TILE_BLOCKS
+                                b_cnt = (p_te - p_ts) * TILE_BLOCKS
+                                p_addr = dt.int64(peers[peer]) + blk_rel
+                                src_b = _gm_view_u16(p_addr, CANDIDATE_TOPK_BLOCKS)
+                                mem_copy(
+                                    mb_keys[b_start : b_start + b_cnt],
+                                    src_b[:b_cnt],
+                                    options=copy_options(l2_cache_ctl=_CACHE_NOTALLOC_KEEP),
                                 )
-                                reg.vstore(cand_ub, i * 64, b32, fm)
-                            reg.vstore_first(ctot_ub, 0, reg.vdups(CANDIDATE_TOPK_BLOCKS, dt.int32, mask=fm))
-                            reg.vmem_bar("vst_vld")
+                            vec_pipe_barrier(PIPE.ALL)
+                            if b_pad > b_total:
+                                with vf(mode="simt", thread=256):
+                                    tid = dt.int32(d.simt.thread_idx()[0])
+                                    p_idx = b_total + tid
+                                    if p_idx < b_pad:
+                                        mb_keys[p_idx] = dt.uint16(0)
+                                vec_pipe_barrier(PIPE.ALL)
+                            if (eff % 8) != dt.int32(0):
+                                mb_keys[eff // 8] = dt.uint16(65535)
+                                vec_pipe_barrier(PIPE.ALL)
+
+                            _rank_and_sort_fast(mb_keys, b_pad, CANDIDATE_TOPK_BLOCKS, btmp_ub, bflg_ub, bwin_ub)
+                            with vf(mode="simd"):
+                                fm = reg.full_mask()
+                                for i in d.range_constexpr(CANDIDATE_TOPK_BLOCKS // 64):
+                                    b32 = reg.vreinterpret_lanes(
+                                        reg.vload_unpack(bwin_ub, i * 64, unpack_mode=reg.UnpackMode.B16_TO_B32), dt.int32
+                                    )
+                                    reg.vstore(cand_ub, i * 64, b32, fm)
+                                reg.vstore_first(ctot_ub, 0, reg.vdups(CANDIDATE_TOPK_BLOCKS, dt.int32, mask=fm))
+                                reg.vmem_bar("vst_vld")
+                        else:
+                            # 1M path (>131K): merge 8 x 2048 = 16,384 (keys, offs) from peers -> global Top-2048
+                            m_b_len = WORLD_SIZE * CANDIDATE_TOPK_BLOCKS  # 16,384
+                            mb_keys = Buffer(MemLoc.UB, dt.uint16, make_layout((m_b_len,)))
+                            mb_offs = Buffer(MemLoc.UB, dt.uint16, make_layout((m_b_len,)))
+                            mb_keys_2d = from_tensor(mb_keys, dt.uint16, make_layout((WORLD_SIZE, CANDIDATE_TOPK_BLOCKS)))
+                            mb_offs_2d = from_tensor(mb_offs, dt.uint16, make_layout((WORLD_SIZE, CANDIDATE_TOPK_BLOCKS)))
+                            btmp_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((m_b_len,)))
+                            bflg_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((m_b_len,)))
+                            bwin_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((CANDIDATE_TOPK_BLOCKS,)))
+                            for step in d.range_constexpr(WORLD_SIZE):
+                                peer = (rank_i32 + step) % WORLD_SIZE
+                                p_addr = dt.int64(peers[peer]) + blk_rel
+                                src_bk = make_tensor(
+                                    make_pointer(dt.uint16, p_addr, MemLoc.GM), make_layout((1, CANDIDATE_TOPK_BLOCKS))
+                                )
+                                src_bo = make_tensor(
+                                    make_pointer(dt.uint16, p_addr + BLOCK_KEYS_BYTES, MemLoc.GM),
+                                    make_layout((1, CANDIDATE_TOPK_BLOCKS)),
+                                )
+                                mem_copy(
+                                    mb_keys_2d[peer : peer + 1, 0:CANDIDATE_TOPK_BLOCKS],
+                                    src_bk,
+                                    options=copy_options(l2_cache_ctl=_CACHE_NOTALLOC_KEEP),
+                                )
+                                mem_copy(
+                                    mb_offs_2d[peer : peer + 1, 0:CANDIDATE_TOPK_BLOCKS],
+                                    src_bo,
+                                    options=copy_options(l2_cache_ctl=_CACHE_NOTALLOC_KEEP),
+                                )
+                            vec_pipe_barrier(PIPE.ALL)
+                            _rank_and_sort_fast(mb_keys, dt.int32(m_b_len), CANDIDATE_TOPK_BLOCKS, btmp_ub, bflg_ub, bwin_ub)
+                            with vf(mode="simt", thread=512):
+                                tid = dt.int32(d.simt.thread_idx()[0])
+                                for s in d.range_constexpr(CANDIDATE_TOPK_BLOCKS // 512):
+                                    bi = s * 512 + tid
+                                    slot_pos = dt.int32(bwin_ub[bi])
+                                    p_id = slot_pos // CANDIDATE_TOPK_BLOCKS
+                                    p_b_start = ((num_tiles * p_id) // 8) * TILE_BLOCKS
+                                    cand_ub[0, bi] = p_b_start + dt.int32(mb_offs[slot_pos])
+                            ctot_ub[0] = dt.int32(CANDIDATE_TOPK_BLOCKS)
+                            vec_pipe_barrier(PIPE.ALL)
 
                     mem_copy(cand_out[row : row + 1, 0:CANDIDATE_TOPK_BLOCKS], cand_ub)
                     mem_copy(cand_lens[row : row + 1,], ctot_ub[0:1,])
@@ -1245,6 +1454,8 @@ def compile_qli_cp8(
     qli_pages = d.Dim("QLI_PAGES", min=1)
     qli_pitch = d.Dim("QLI_PITCH", min=1)
     qli_cap = d.Dim("QLI_CAP", min=1)
+    local_tok_dim = d.Dim("LOCAL_TOK", min=16896)
+    local_blk_dim = d.Dim("LOCAL_BLK", min=2048)
     specs = (
         S((rows * 32, 64), dt.uint8),
         S((rows * 32, 4), dt.uint8),
@@ -1256,8 +1467,8 @@ def compile_qli_cp8(
         S((2,), dt.int32),
         S((1,), dt.int32),
         S((1,), dt.int32),
-        S((rows, MAX_LOCAL_TOKENS), dt.uint16),
-        S((rows, MAX_LOCAL_BLOCKS), dt.uint16),
+        S((rows, local_tok_dim), dt.uint16),
+        S((rows, local_blk_dim), dt.uint16),
         S((rows, TOKEN_TOPK), dt.int32),
         S((rows,), dt.int32),
         S((rows, CANDIDATE_TOPK_BLOCKS), dt.int32),
@@ -1369,7 +1580,13 @@ def run_qli_cp8_for_layer(
     """High-level single-call entry for QLI-CP8 source layers (allocates scratch & checks pitches)."""
     if key.stride(0) != key_scales.stride(0):
         raise RuntimeError("QLI-CP8 requires equal cache plane pitches")
-    work = allocate_qli_cp8_workspace(positions.numel(), q.device)
+    max_seq_tokens = table.shape[1] * (64 if ratio == 2 else 128)
+    per_rank_tokens = ((max_seq_tokens + WORLD_SIZE - 1) // WORLD_SIZE + 255) // 256 * 256
+    work = allocate_qli_cp8_workspace(
+        positions.numel(),
+        q.device,
+        max_local_tokens=min(MAX_LOCAL_TOKENS, max(16896, per_rank_tokens)),
+    )
     run_qli_cp8(
         q,
         scales,

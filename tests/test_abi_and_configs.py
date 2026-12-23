@@ -203,7 +203,8 @@ def test_qkv_ring4_consumer_launch(monkeypatch, stride, position_type):
     assert query.shape == (6, 8, 512) and query.data_ptr() == q_out.data_ptr()
     assert builds == [((6, 4, 9216, 17, positions.dtype), {"prefix_stride": stride, "score_ring_depth": 4})]
     [launch] = launches
-    assert len(launch) == 43
+    assert len(launch) == 44
+    assert launch[43].shape == (768, 8704) and launch[43].dtype == torch.uint8
     assert all(
         a is b
         for a, b in zip(
